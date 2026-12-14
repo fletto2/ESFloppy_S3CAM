@@ -193,7 +193,12 @@ __attribute__((optimize("Ofast"))) IRAM_ATTR void disk2Loop(volatile SdTaskInter
             }
         }
 #if defined(BOARD_S3CAM)
-        if (selectedDrive != 0xFFFFFFFF) {
+        // Count real disk work only. A boot ROM keeps selecting an empty drive while it waits for
+        // a disk, so a selected drive alone must not count, or drivesIdle never goes true and web
+        // jobs (such as mounting the disk it waits for) never run.
+        if ((selectedDrive < 3 && metadata[selectedDrive]->diskInserted)
+            || bufferStatus.bufferDirty || bufferStatus.loadPending
+            || trackParams[0].pendingDispatch || trackParams[1].pendingDispatch || trackParams[2].pendingDispatch) {
             sdTaskInterface->activitySeq = sdTaskInterface->activitySeq + 1;
         }
 #endif

@@ -104,7 +104,7 @@ struct SdTaskInterface {
     uint32_t resultCode; // A result code that the task can set to indicate success or failure of the command
     bool initDone; // This goes high when the task is done initializing itelf
 #if defined(BOARD_S3CAM)
-    uint32_t activitySeq; // Incremented by drive loops when a drive is enabled or transferring
+    uint32_t activitySeq; // Incremented by drive loops while a drive does real disk work
 #endif
 };
 

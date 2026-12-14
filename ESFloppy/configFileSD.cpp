@@ -161,7 +161,16 @@ void readConfigFile(DiskConfig* config) {
         uint32_t lineLength = strlen(headerLine);
         if (lineLength > 0 && headerLine[lineLength - 1] == '\n') {
             headerLine[lineLength - 1] = '\0';
+#if defined(BOARD_S3CAM)
+            lineLength--;
+#endif
         }
+#if defined(BOARD_S3CAM)
+        // A file saved with CRLF line ends must keep its assignments, not be replaced by an empty one
+        if (lineLength > 0 && headerLine[lineLength - 1] == '\r') {
+            headerLine[lineLength - 1] = '\0';
+        }
+#endif
         if (strcmp(headerLine, "ESFloppy Config") != 0) {
             // If not, then create a new default config file again and return the empty config
             configFile.close();

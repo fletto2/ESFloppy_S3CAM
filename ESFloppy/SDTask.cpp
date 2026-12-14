@@ -54,6 +54,11 @@ File32 disk[4]; // The disk images for the drives; 0 is upper Twiggy, 1 is lower
 FatFile rootDir; // The root directory of the SD card
 
 #if defined(BOARD_S3CAM) && USE_SDMMC
+// Mounts the FAT volume: the first partition, or a card formatted with no partition table
+static bool mountSdmmcVolume() {
+    return SDCard.FatVolume::begin(&sdmmcCard) || SDCard.FatVolume::begin(&sdmmcCard, true, 0);
+}
+
 // SD card loss and recovery for the web server. Both run on the SD task only, while the drives are idle
 bool sdCardPresent() {
     return sdmmcCard.isPresent();
@@ -63,7 +68,7 @@ bool sdCardPresent() {
 bool sdCardRemount() {
     rootDir.close();
     if (!sdmmcCard.begin()) return false;
-    if (!SDCard.FatVolume::begin(&sdmmcCard)) return false;
+    if (!mountSdmmcVolume()) return false;
     return rootDir.open("/");
 }
 #endif
@@ -519,8 +524,17 @@ static void attemptFirmwareUpdateFrom(const FwUpdateFileName& name, bool forceUp
         free(fwOtaBuf);
         Serial.printf("%s: no %s marker, not flashed\n", name.path, fwBoardMarker);
         recordOtaOutcome(2, "FW file is for another board");
-#endif
+        if (strcmp(name.path, FW_UPDATE_FILE) == 0) {
+            // A file under this board's own name is meant for it, so it is bad. Rename it,
+            // or it is read and checked again at every boot
+            quarantineBadFwFile(name);
+            drawFwUpdateError("FW is for other board!");
+        }
+        // The stock name may hold a file for a stock ESFloppy, so keep it, and skip the
+        // error screen wait: it would hold up loading the drives at every boot
+#else
         drawFwUpdateError("FW is for other board!");
+#endif
         return;
     }
 
@@ -627,6 +641,20 @@ static void attemptFirmwareUpdateFrom(const FwUpdateFileName& name, bool forceUp
         return;
     }
 
+#if defined(BOARD_S3CAM)
+    // Remove the update file before the switch. If it stayed, and the new image rolled back
+    // (no WiFi IP in time), this image would flash it again at every boot
+    updateFile.close();
+    if (!SDCard.remove(name.path)) {
+        // Not switched, so nothing changes. Rename the file if that works, so the
+        // next boot does not read it and write the OTA slot all over again
+        quarantineBadFwFile(name);
+        recordOtaOutcome(2, "Can't remove FW file");
+        drawFwUpdateError("Can't remove FW file!");
+        return;
+    }
+#endif
+
     // And the very last thing: if all of that succeeded, then we need to switch the boot partition to the new firmware's partition
     // The beauty of this method is that if anything fails up to this point, the ESP will just keep booting from the old partition and nothing breaks
     // We only switch to the new partition here at the very end
@@ -643,7 +671,6 @@ static void attemptFirmwareUpdateFrom(const FwUpdateFileName& name, bool forceUp
     // If all of that succeeded, then we actually succeeded with the firmware update, so close the file and display a success message
     updateFile.close();
 #if defined(BOARD_S3CAM)
-    SDCard.remove(name.path);
     char detail[48];
     snprintf(detail, sizeof(detail), "%s -> %s (%s)",
              FIRMWARE_VERSION, header.versionString, updatePartition->label);
@@ -863,7 +890,7 @@ void sdCardTask(void* params) {
     OLED.setFontDirection(0);
     // And now move onto the SD card
 #if USE_SDMMC
-    bool sdOk = sdmmcCard.begin() && SDCard.FatVolume::begin(&sdmmcCard);
+    bool sdOk = sdmmcCard.begin() && mountSdmmcVolume();
 #else
     bool sdOk = SDCard.begin(SD_CONFIG);
 #endif

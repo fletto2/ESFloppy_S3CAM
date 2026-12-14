@@ -15,8 +15,9 @@ This is a fork of ESFloppy by Alex Anderson-McLeod ([alexthecat123](https://gith
 - A build for the ESP32-S3 WROOM CAM board (1-bit SDMMC card slot, no OLED, no buttons), turned on with `-DBOARD_S3CAM=1`. The stock ESFloppy build keeps Alex's behavior, apart from the board marker check on firmware updates described under Building.
 - A web interface styled after the System 6 Control Panel. It shows the OLED screen live and has the keypad, the emulation mode, insert, eject and write protect for each drive, an SD card file manager (upload, download, rename, delete), WiFi settings, firmware update and a log view.
 - Firmware update over WiFi. If the new firmware fails to start, or cannot get a WiFi address within 30 seconds of its first boot, the board rolls back to the old one.
-- Web jobs wait until the drives are idle, so WiFi never gets in the way of a disk transfer. A Mac polling an empty drive does not count as busy.
-- The SD card can be pulled and put back while the board runs. All drives are ejected, and the card comes back without a reboot.
+- Web jobs wait until the drives are idle, so WiFi never gets in the way of a disk transfer. A Mac polling an empty drive, or an Apple II boot ROM spinning an empty Disk II drive, does not count as busy.
+- The SD card can be pulled and put back while the board runs. All drives are ejected, and the card comes back without a reboot once every drive is closed. A card formatted with no partition table also works.
+- An upload over an existing file is written to a hidden staging file first, and replaces the old file only when it is complete, so a failed or cut off upload leaves the old file as it was. A mounted image cannot be replaced, renamed or deleted, also under another name for the same file (such as its 8.3 short name).
 - In Sony mode the file manager grays out 720K and 1.44MB images, because MFM disks are not currently supported by Alex's upstream code.
 - A wiring diagram and pinout for the board in `db19_wiring.html`. Open it in a browser.
 
@@ -46,7 +47,7 @@ Make a file named `esfloppy_wifi.txt` in the root of the SD card. Put the SSID o
 
 The board prints `WiFi connected: <address>` on the USB serial port at 115200 baud. Open that address in a browser, or find it in your router. The board answers only when the browser uses its IP address or a name such as `esfloppy.local` (also `esfloppy`, `esfloppy.lan` and `esfloppy.home.arpa`). Any other name gets an error, so a web site cannot point its own name at the board and use it from your browser.
 
-The web interface has no password.
+The web interface has no password. The file manager does not list `esfloppy_wifi.txt`, and cannot download, rename, delete or replace it: change it from the WiFi settings, or on the card in a computer. The WiFi settings send the password in the request URL, so use them only on a network you trust.
 
 <img src="images/s3cam_webui_settings.png" width="800" />
 
@@ -64,7 +65,7 @@ python pack_fw.py out/ESFloppy.ino.bin esfloppy_s3cam_fw.bin
 
 For the first flash, plug the USB-C port marked TTL into the PC and upload with `arduino-cli upload` using the same board settings. If it cannot enter download mode, hold BOOT, press RESET, then let go of BOOT. After that, update from the Settings tab with the packed file, or copy it to the root of the SD card as `esfloppy_s3cam_fw.bin`. The board also reads `esfloppy_fw.bin`, the stock file name. A ready-made `build/s3cam/esfloppy_s3cam_fw.bin` is in this repo. Never copy it to a stock ESFloppy's SD card under the stock name `esfloppy_fw.bin`: Alex's 2.0 firmware does not check the board marker and would install it, and the stock board then needs a USB reflash.
 
-Stock ESFloppy and S3 CAM update files have the same header, so each firmware carries a board marker string, and the board only installs firmware with its own marker. A stock ESFloppy file on the SD card is left alone, and the web page refuses it. Firmware older than 2.0.10 has no marker, so a board running 2.0.10 or later does not go back to it by update; flash it over USB.
+Stock ESFloppy and S3 CAM update files have the same header, so each firmware carries a board marker string, and the board only installs firmware with its own marker. A stock ESFloppy file under the stock name `esfloppy_fw.bin` is left alone, and the web page refuses it. A file with no S3 CAM marker under the name `esfloppy_s3cam_fw.bin` is renamed to `esfloppy_s3cam_fw.bad`. The S3 CAM deletes the update file before it switches to the new firmware, so it is installed only once. Firmware older than 2.0.10 has no marker, so a board running 2.0.10 or later does not go back to it by update; flash it over USB.
 
 The web interface needs the `X-ESFloppy: 1` request header on every POST, so other web sites cannot send commands to the board through your browser. To update from the command line:
 

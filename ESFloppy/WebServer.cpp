@@ -52,6 +52,8 @@ static File32 s_uploadFile;
 static bool s_uploadOpen = false;
 static bool s_uploadInProgress = false;
 static char s_uploadPath[512] = {0};
+static char s_uploadDest[512] = {0};
+static bool s_uploadOverwrite = false;
 
 #if USE_SDMMC
 bool sdCardPresent();
@@ -227,6 +229,11 @@ static bool canonicalizePath(const char* in, char* out, size_t outSize) {
             (segLen == 2 && segStart[0] == '.' && segStart[1] == '.')) {
             return false;
         }
+        // SdFat drops leading spaces and trailing dots and spaces from a name, so "/a.dsk.",
+        // "/a.dsk " and "/ a.dsk" all open "/a.dsk". A FAT name cannot hold them, so refuse them
+        if (segStart[0] == ' ' || segStart[segLen - 1] == ' ' || segStart[segLen - 1] == '.') {
+            return false;
+        }
         if (pos + 1 + segLen >= outSize) return false;
         out[pos++] = '/';
         memcpy(out + pos, segStart, segLen);
@@ -255,11 +262,45 @@ static bool isDriveBusy(int i) {
     return diskMetadataPointers[i]->diskInserted || disk[i].isOpen();
 }
 
-static bool isPathMounted(const char* path) {
-    char canonTarget[512];
-    if (!canonicalizePath(path, canonTarget, sizeof(canonTarget)) || strcmp(canonTarget, "/") == 0) {
-        return false;
+// Each file and folder on a FAT card has its own cluster chain, so two open handles with the
+// same first sector are the same entry. Names alone miss aliases, such as the 8.3 short name
+// "/DISK~1.DSK" of "/Disk image.dsk", which open the same file
+static bool sameFatEntry(const FatFile& a, const FatFile& b) {
+    if (!a.isOpen() || !b.isOpen()) return false;
+    uint32_t sector = a.firstSector();
+    return sector != 0 && sector == b.firstSector();
+}
+
+// True when the path, or a folder on the way to it, opens the same entry as f.
+// Runs on the SD task only, so the buffer can be static
+static bool pathPassesThrough(const char* path, const FatFile& f) {
+    static char buf[1030];
+    if (!path || !path[0] || !f.isOpen() || f.firstSector() == 0) return false;
+    int n = snprintf(buf, sizeof(buf), "%s%s", (path[0] == '/') ? "" : "/", path);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return false;
+    for (size_t i = 1; ; i++) {
+        char c = buf[i];
+        if (c != '/' && c != '\0') continue;
+        buf[i] = '\0';
+        FatFile part;
+        bool hit = part.open(buf, O_RDONLY) && sameFatEntry(part, f);
+        part.close();
+        if (hit) return true;
+        if (c == '\0') return false;
+        buf[i] = c;
     }
+}
+
+// True when a drive holds the file that f has open
+static bool isOpenFileMounted(const FatFile& f) {
+    for (int i = 0; i < 4; i++) {
+        if (isDriveBusy(i) && sameFatEntry(f, disk[i])) return true;
+    }
+    return false;
+}
+
+// True when a drive holds a file of this name. Use isPathMounted, which also catches aliases
+static bool isNameMounted(const char* canonTarget) {
     char canonMounted[512];
     for (int i = 0; i < 4; i++) {
         if (isDriveBusy(i) && driveFilenames[i][0] &&
@@ -271,6 +312,20 @@ static bool isPathMounted(const char* path) {
     return false;
 }
 
+static bool isPathMounted(const char* path) {
+    char canonTarget[512];
+    if (!canonicalizePath(path, canonTarget, sizeof(canonTarget)) || strcmp(canonTarget, "/") == 0) {
+        return false;
+    }
+    if (isNameMounted(canonTarget)) return true;
+    // Another name for a mounted file opens the same entry
+    FatFile target;
+    if (!target.open(canonTarget, O_RDONLY)) return false;
+    bool mounted = isOpenFileMounted(target);
+    target.close();
+    return mounted;
+}
+
 static bool isPathOrDescendantMounted(const char* path) {
     char canonTarget[512];
     if (!canonicalizePath(path, canonTarget, sizeof(canonTarget))) {
@@ -280,15 +335,72 @@ static bool isPathOrDescendantMounted(const char* path) {
     size_t targetLen = strlen(canonTarget);
     char canonMounted[512];
     for (int i = 0; i < 4; i++) {
-        if (!isDriveBusy(i) || !driveFilenames[i][0]) continue;
+        if (!isDriveBusy(i)) continue;
         if (isRoot) return true;
+        if (!driveFilenames[i][0]) continue;
         if (canonicalizePath(driveFilenames[i], canonMounted, sizeof(canonMounted)) &&
             strncasecmp(canonMounted, canonTarget, targetLen) == 0 &&
             (canonMounted[targetLen] == '\0' || canonMounted[targetLen] == '/')) {
             return true;
         }
     }
-    return false;
+    // Another name for a mounted file, or for a folder above one, opens the same entry
+    FatFile target;
+    if (!target.open(canonTarget, O_RDONLY)) return false;
+    bool mounted = false;
+    for (int i = 0; i < 4 && !mounted; i++) {
+        if (!isDriveBusy(i)) continue;
+        if (sameFatEntry(target, disk[i])) {
+            mounted = true;
+        } else if (target.isDir() && driveFilenames[i][0] && pathPassesThrough(driveFilenames[i], target)) {
+            mounted = true;
+        }
+    }
+    target.close();
+    return mounted;
+}
+
+// The WiFi file holds the network password. The web page changes it only through the WiFi
+// settings: it is not listed, and cannot be downloaded, mounted, renamed, deleted or uploaded over
+static const char kWifiFilePath[] = "/esfloppy_wifi.txt";
+
+// Regular uploads are written to this hidden file, then renamed over the target when complete,
+// so a failed or cut off upload never leaves a truncated file in place of the old one
+static const char kUploadTempPath[] = "/.esfloppy_upload.tmp";
+// The replaced file is parked here while the new one is renamed into place
+static const char kUploadOldPath[] = "/.esfloppy_upload.old";
+// Web firmware updates are staged here, then renamed to FW_UPDATE_FILE
+static const char kFwTempPath[] = "/esfloppy_fw.tmp";
+
+// True when two canonical paths name the same entry, by name or on the card
+static bool isSameEntry(const char* canonA, const char* canonB) {
+    if (strcasecmp(canonA, canonB) == 0) return true;
+    FatFile a;
+    FatFile b;
+    bool same = a.open(canonA, O_RDONLY) && b.open(canonB, O_RDONLY) && sameFatEntry(a, b);
+    a.close();
+    b.close();
+    return same;
+}
+
+static bool isWifiFile(const char* canon) {
+    return isSameEntry(canon, kWifiFilePath);
+}
+
+// The upload or firmware staging files, which only the upload code may touch
+static bool isUploadWorkFile(const char* canon) {
+    return isSameEntry(canon, kUploadTempPath) || isSameEntry(canon, kUploadOldPath) ||
+           isSameEntry(canon, kFwTempPath);
+}
+
+// True when a download is reading this file. Deleting or replacing it would free the
+// clusters the download still reads
+static bool isBeingDownloaded(const char* canon) {
+    if (!s_dlOpen) return false;
+    FatFile target;
+    bool same = target.open(canon, O_RDONLY) && sameFatEntry(target, s_dlFile);
+    target.close();
+    return same;
 }
 
 static int getActiveChainLength() {
@@ -431,10 +543,18 @@ static QueryParamResult getQueryParam(httpd_req_t* req, const char* key, char* o
 static String jsonEscape(const char* s) {
     String out;
     for (; *s; s++) {
-        if (*s == '"' || *s == '\\') { out += '\\'; out += *s; }
-        else if (*s == '\n') out += "\\n";
-        else if (*s == '\r') {}
-        else out += *s;
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) {
+            // JSON allows no raw control characters in a string
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            out += esc;
+        }
+        else out += (char)c;
     }
     return out;
 }
@@ -469,7 +589,7 @@ static void readWifiFileFromSd() {
     s_wifiSsid[0] = '\0';
     s_wifiPass[0] = '\0';
     File32 f;
-    if (!f.open("/esfloppy_wifi.txt", O_RDONLY)) {
+    if (!f.open(kWifiFilePath, O_RDONLY)) {
         return;
     }
     readWifiLine(f, s_wifiSsid, sizeof(s_wifiSsid));
@@ -639,8 +759,14 @@ static bool hostIsTrusted(httpd_req_t* req, const char* boardName) {
     return false;
 }
 
+// Length of the request path without its query string. The WiFi settings send the
+// password in the query string, and the log can be read from the web page
+static int uriPathLen(const char* uri) {
+    return (int)strcspn(uri, "?");
+}
+
 static esp_err_t refuseUnknownHost(httpd_req_t* req) {
-    webLog("Refused %s: unknown Host name", req->uri);
+    webLog("Refused %.*s: unknown Host name", uriPathLen(req->uri), req->uri);
     httpd_resp_set_hdr(req, "Connection", "close");
     return sendJsonErr(req, "Unknown host name, use the board's IP address or esfloppy.local", 403);
 }
@@ -668,7 +794,7 @@ static esp_err_t handleGuardedPost(httpd_req_t* req) {
     if (!hasCustomHeader(req)) why = "Missing X-ESFloppy header";
     else if (!originMatchesHost(req)) why = "Cross-origin request refused";
     if (why) {
-        webLog("Refused POST %s: %s", req->uri, why);
+        webLog("Refused POST %.*s: %s", uriPathLen(req->uri), req->uri, why);
         // The body is not read, so close the connection after the reply
         httpd_resp_set_hdr(req, "Connection", "close");
         return sendJsonErr(req, why, 403);
@@ -891,11 +1017,13 @@ static esp_err_t handleUploadCommon(httpd_req_t* req, const char* destPath, bool
         }
     }
 
-    const char* stagePath = isFwUpdate ? "/esfloppy_fw.tmp" : destPath;
+    // The data goes to a staging file first. JOB_UPLOAD_END renames it over the target
+    const char* stagePath = isFwUpdate ? kFwTempPath : kUploadTempPath;
     char errMsg[128] = {0};
     WebJob* beginJob = new WebJob();
     beginJob->type = JOB_UPLOAD_BEGIN;
-    strlcpy(beginJob->path1, stagePath, sizeof(beginJob->path1));
+    strlcpy(beginJob->path1, destPath, sizeof(beginJob->path1));
+    strlcpy(beginJob->path2, stagePath, sizeof(beginJob->path2));
     beginJob->totalSize = (uint32_t)req->content_len;
     beginJob->overwrite = isFwUpdate ? true : overwrite;
     bool beginTimedOut = false;
@@ -1052,10 +1180,6 @@ static esp_err_t handleUploadCommon(httpd_req_t* req, const char* destPath, bool
     WebJob* endJob = new WebJob();
     endJob->type = JOB_UPLOAD_END;
     endJob->removePartial = failed;
-    if (isFwUpdate && !failed) {
-        strlcpy(endJob->path1, "/esfloppy_fw.tmp", sizeof(endJob->path1));
-        strlcpy(endJob->path2, FW_UPDATE_FILE, sizeof(endJob->path2));
-    }
     char endErr[96] = {0};
     if (!runJob(endJob, endErr, sizeof(endErr), nullptr)) {
         if (!failed) {
@@ -1392,6 +1516,12 @@ static esp_err_t handleWs(httpd_req_t* req) {
             return ESP_FAIL;
         }
         int fd = httpd_req_to_sockfd(req);
+        // A plain GET without the Upgrade header reaches this handler too. It is no WebSocket,
+        // so answer it and keep it off the client list, where it would push out a real client
+        if (httpd_ws_get_fd_info(req->handle, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+            httpd_resp_set_hdr(req, "Connection", "close");
+            return sendJsonErr(req, "WebSocket upgrade required");
+        }
         registerWsClient(fd);
         return ESP_OK;
     }
@@ -1433,8 +1563,9 @@ static esp_err_t handleWs(httpd_req_t* req) {
     return ESP_OK;
 }
 
-static bool isHiddenEntry(FatFile& entry, const char* name) {
+static bool isHiddenEntry(FatFile& entry, const char* name, bool inRoot) {
     if (!name || name[0] == '\0' || name[0] == '.') return true;
+    if (inRoot && strcasecmp(name, kWifiFilePath + 1) == 0) return true;
     if (entry.isHidden() || entry.isSystem()) return true;
     if (strcasecmp(name, "System Volume Information") == 0) return true;
     if (strcasecmp(name, "$RECYCLE.BIN") == 0) return true;
@@ -1462,6 +1593,72 @@ static const char* openResultStr(OpenResult res) {
         case ResultWozBadCRC: return "WOZ bad CRC";
         default: return "Open failed";
     }
+}
+
+// Checks that an upload may write to the target canon, at the start and again at the end
+static bool checkUploadTarget(const char* canon, bool overwrite, char* err, size_t errSize) {
+    if (isWifiFile(canon) || isUploadWorkFile(canon)) {
+        snprintf(err, errSize, "Protected file");
+        return false;
+    }
+    if (isPathMounted(canon)) {
+        snprintf(err, errSize, "Cannot overwrite mounted image");
+        return false;
+    }
+    if (isBeingDownloaded(canon)) {
+        snprintf(err, errSize, "File is being downloaded");
+        return false;
+    }
+    // The data goes to a staging file in the root, so check that the target folder exists
+    const char* slash = strrchr(canon, '/');
+    if (slash && slash != canon) {
+        char parent[512];
+        size_t parentLen = (size_t)(slash - canon);
+        memcpy(parent, canon, parentLen);
+        parent[parentLen] = '\0';
+        FatFile dir;
+        bool dirOk = dir.open(parent, O_RDONLY) && dir.isDir();
+        dir.close();
+        if (!dirOk) {
+            snprintf(err, errSize, "Folder not found");
+            return false;
+        }
+    }
+    FatFile existing;
+    bool exists = existing.open(canon, O_RDONLY);
+    bool isDir = exists && existing.isDir();
+    existing.close();
+    if (isDir) {
+        snprintf(err, errSize, "Target is a folder");
+        return false;
+    }
+    if (exists && !overwrite) {
+        snprintf(err, errSize, "File exists");
+        return false;
+    }
+    return true;
+}
+
+// Puts the complete staging file in place of dest. An old dest is parked under
+// kUploadOldPath until the new file is in place, and put back if that fails
+static bool finishUpload(const char* stage, const char* dest, bool overwrite, char* err, size_t errSize) {
+    // A drive may have mounted the old file while the upload ran
+    if (!checkUploadTarget(dest, overwrite, err, errSize)) return false;
+    bool replacing = SDCard.exists(dest);
+    if (replacing) {
+        if (SDCard.exists(kUploadOldPath)) SDCard.remove(kUploadOldPath);
+        if (!SDCard.rename(dest, kUploadOldPath)) {
+            snprintf(err, errSize, "Cannot replace file");
+            return false;
+        }
+    }
+    if (!SDCard.rename(stage, dest)) {
+        if (replacing) SDCard.rename(kUploadOldPath, dest);
+        snprintf(err, errSize, "Failed to finalize file");
+        return false;
+    }
+    if (replacing) SDCard.remove(kUploadOldPath);
+    return true;
 }
 
 static void executeJobInSdTask(WebJob* job) {
@@ -1516,9 +1713,10 @@ static void executeJobInSdTask(WebJob* job) {
             bool truncated = false;
             int count = 0;
             const int kMaxEntries = 256;
+            bool inRoot = (strcmp(canonDir, "/") == 0);
             while (entry.openNext(&dir, O_RDONLY)) {
                 entry.getName(name, sizeof(name));
-                if (!isHiddenEntry(entry, name)) {
+                if (!isHiddenEntry(entry, name, inRoot)) {
                     if (count >= kMaxEntries) {
                         truncated = true;
                         entry.close();
@@ -1535,7 +1733,12 @@ static void executeJobInSdTask(WebJob* job) {
                         escName.c_str(),
                         entry.isDir() ? "true" : "false",
                         (unsigned long)entry.fileSize(),
-                        isPathMounted(full) ? "true" : "false");
+                        (isNameMounted(full) || isOpenFileMounted(entry)) ? "true" : "false");
+                    if (itemLen >= 0 && (size_t)itemLen >= sizeof(item)) {
+                        // The escaped name does not fit, so leave this entry out
+                        entry.close();
+                        continue;
+                    }
                     if (itemLen < 0 || pos + (size_t)itemLen + 24 >= cap) {
                         truncated = true;
                         entry.close();
@@ -1582,6 +1785,10 @@ static void executeJobInSdTask(WebJob* job) {
             }
             if (isPathMounted(canonPath)) {
                 snprintf(job->err, sizeof(job->err), "Image already loaded in another drive");
+                break;
+            }
+            if (isWifiFile(canonPath) || isUploadWorkFile(canonPath)) {
+                snprintf(job->err, sizeof(job->err), "Not a disk image");
                 break;
             }
             OpenResult res = openImage(canonPath, &disk[job->drive], diskMetadataPointers[job->drive]);
@@ -1724,6 +1931,11 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "No disk inserted");
                 break;
             }
+            if (!job->flag && s_dlOpen && sameFatEntry(s_dlFile, disk[job->drive])) {
+                // A download of a mounted image is allowed only while the host cannot write to it
+                snprintf(job->err, sizeof(job->err), "Image is being downloaded");
+                break;
+            }
             if (job->flag && !diskMetadataPointers[job->drive]->readOnly) {
                 uint32_t m = configSettings.emulMode;
                 bool isFloppyTrackMode = (m == ModeSonyLisa || m == ModeSonyMac ||
@@ -1787,8 +1999,16 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "Invalid path");
                 break;
             }
+            if (isWifiFile(canon) || isUploadWorkFile(canon)) {
+                snprintf(job->err, sizeof(job->err), "Protected file");
+                break;
+            }
             if (isPathOrDescendantMounted(canon)) {
                 snprintf(job->err, sizeof(job->err), "Cannot delete mounted image or parent folder");
+                break;
+            }
+            if (isBeingDownloaded(canon)) {
+                snprintf(job->err, sizeof(job->err), "File is being downloaded");
                 break;
             }
             FatFile target;
@@ -1820,8 +2040,21 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "Source and target match");
                 break;
             }
+            if (isWifiFile(canon1) || isWifiFile(canon2) || isUploadWorkFile(canon1) || isUploadWorkFile(canon2)) {
+                snprintf(job->err, sizeof(job->err), "Protected file");
+                break;
+            }
             size_t len1 = strlen(canon1);
-            if (strncasecmp(canon2, canon1, len1) == 0 && canon2[len1] == '/') {
+            bool intoItself = (strncasecmp(canon2, canon1, len1) == 0 && canon2[len1] == '/');
+            if (!intoItself) {
+                // The target may reach the folder through another name for it
+                FatFile src;
+                if (src.open(canon1, O_RDONLY) && src.isDir()) {
+                    intoItself = pathPassesThrough(canon2, src);
+                }
+                src.close();
+            }
+            if (intoItself) {
                 snprintf(job->err, sizeof(job->err), "Cannot move folder into itself");
                 break;
             }
@@ -1838,25 +2071,23 @@ static void executeJobInSdTask(WebJob* job) {
             break;
         }
         case JOB_UPLOAD_BEGIN: {
+            // path1 is the target, path2 the staging file the data goes to
             char canon[512];
             if (!canonicalizePath(job->path1, canon, sizeof(canon)) || strcmp(canon, "/") == 0) {
                 snprintf(job->err, sizeof(job->err), "Invalid path");
                 break;
             }
-            if (isPathMounted(canon)) {
-                snprintf(job->err, sizeof(job->err), "Cannot overwrite mounted image");
-                break;
-            }
-            if (!job->overwrite && SDCard.exists(canon)) {
-                snprintf(job->err, sizeof(job->err), "File exists");
+            if (!checkUploadTarget(canon, job->overwrite, job->err, sizeof(job->err))) {
                 break;
             }
             if (s_uploadOpen) { s_uploadFile.close(); s_uploadOpen = false; }
-            if (!s_uploadFile.open(canon, O_WRONLY | O_CREAT | O_TRUNC)) {
+            if (!s_uploadFile.open(job->path2, O_WRONLY | O_CREAT | O_TRUNC)) {
                 snprintf(job->err, sizeof(job->err), "Cannot create file");
                 break;
             }
-            strlcpy(s_uploadPath, canon, sizeof(s_uploadPath));
+            strlcpy(s_uploadPath, job->path2, sizeof(s_uploadPath));
+            strlcpy(s_uploadDest, canon, sizeof(s_uploadDest));
+            s_uploadOverwrite = job->overwrite;
             if (job->totalSize > 0) {
                 s_uploadFile.preAllocate(job->totalSize);
             }
@@ -1878,29 +2109,28 @@ static void executeJobInSdTask(WebJob* job) {
             break;
         }
         case JOB_UPLOAD_END: {
+            bool wasOpen = s_uploadOpen;
+            bool synced = true;
             if (s_uploadOpen) {
-                s_uploadFile.sync();
+                synced = s_uploadFile.sync();
                 s_uploadFile.close();
                 s_uploadOpen = false;
             }
-            if (job->removePartial && s_uploadPath[0]) {
+            if (job->removePartial) {
+                if (s_uploadPath[0]) SDCard.remove(s_uploadPath);
+                job->ok = true;
+            } else if (!wasOpen || !s_uploadPath[0] || !s_uploadDest[0]) {
+                // The SD card was lost during the upload, which closed the file
+                snprintf(job->err, sizeof(job->err), "Upload interrupted");
+            } else if (!synced) {
                 SDCard.remove(s_uploadPath);
-                job->ok = true;
-            } else if (!job->removePartial && job->path1[0] && job->path2[0]) {
-                if (SDCard.exists(job->path2)) {
-                    SDCard.remove(job->path2);
-                }
-                if (!SDCard.rename(job->path1, job->path2)) {
-                    SDCard.remove(job->path1);
-                    snprintf(job->err, sizeof(job->err), "Failed to finalize firmware file");
-                    job->ok = false;
-                } else {
-                    job->ok = true;
-                }
+                snprintf(job->err, sizeof(job->err), "SD write failed");
             } else {
-                job->ok = true;
+                job->ok = finishUpload(s_uploadPath, s_uploadDest, s_uploadOverwrite, job->err, sizeof(job->err));
+                if (!job->ok) SDCard.remove(s_uploadPath);
             }
             s_uploadPath[0] = '\0';
+            s_uploadDest[0] = '\0';
             break;
         }
         case JOB_DOWNLOAD_BEGIN: {
@@ -1909,26 +2139,34 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "Invalid path");
                 break;
             }
-            bool blocked = false;
-            char canonMounted[512];
-            for (int i = 0; i < 4; i++) {
-                if (isDriveBusy(i) && driveFilenames[i][0] &&
-                    canonicalizePath(driveFilenames[i], canonMounted, sizeof(canonMounted)) &&
-                    strcasecmp(canonMounted, canonTarget) == 0) {
-                    if (!diskMetadataPointers[i]->diskInserted || !diskMetadataPointers[i]->readOnly) {
-                        blocked = true;
-                    }
-                    break;
-                }
-            }
-            if (blocked) {
-                snprintf(job->err, sizeof(job->err), "Eject or write protect first");
+            if (isWifiFile(canonTarget) || isUploadWorkFile(canonTarget)) {
+                snprintf(job->err, sizeof(job->err), "Protected file");
                 break;
             }
             if (s_dlOpen) { s_dlFile.close(); s_dlOpen = false; }
             if (!s_dlFile.open(canonTarget, O_RDONLY) || s_dlFile.isDirectory()) {
                 if (s_dlFile.isOpen()) s_dlFile.close();
                 snprintf(job->err, sizeof(job->err), "Cannot open file");
+                break;
+            }
+            // A mounted image can be read only while the host cannot write to it.
+            // Compare the open file too, so another name for the image is caught
+            bool blocked = false;
+            bool nameMatch = isNameMounted(canonTarget);
+            for (int i = 0; i < 4; i++) {
+                if (!isDriveBusy(i)) continue;
+                char canonMounted[512];
+                bool match = sameFatEntry(s_dlFile, disk[i]) ||
+                    (nameMatch && driveFilenames[i][0] &&
+                     canonicalizePath(driveFilenames[i], canonMounted, sizeof(canonMounted)) &&
+                     strcasecmp(canonMounted, canonTarget) == 0);
+                if (match && (!diskMetadataPointers[i]->diskInserted || !diskMetadataPointers[i]->readOnly)) {
+                    blocked = true;
+                }
+            }
+            if (blocked) {
+                s_dlFile.close();
+                snprintf(job->err, sizeof(job->err), "Eject or write protect first");
                 break;
             }
             s_dlOpen = true;
@@ -1987,7 +2225,7 @@ static void executeJobInSdTask(WebJob* job) {
                 break;
             }
             File32 f;
-            if (!f.open("/esfloppy_wifi.txt", O_WRONLY | O_CREAT | O_TRUNC)) {
+            if (!f.open(kWifiFilePath, O_WRONLY | O_CREAT | O_TRUNC)) {
                 snprintf(job->err, sizeof(job->err), "Cannot write /esfloppy_wifi.txt");
                 break;
             }
@@ -2070,6 +2308,8 @@ void webServerStart(SdTaskParams* params) {
     config.stack_size = 6144;
     config.max_uri_handlers = 24;
     config.close_fn = handleWsClose;
+    // When every socket is taken, close the least recently used one instead of refusing new ones
+    config.lru_purge_enable = true;
 
     if (httpd_start(&s_httpd, &config) == ESP_OK) {
         const httpd_uri_t uris[] = {
@@ -2113,40 +2353,81 @@ void webServerStart(SdTaskParams* params) {
 }
 
 #if USE_SDMMC
-// The S3 CAM has no card detect pin, so poll the card once a second while the drives are idle.
+// Ejects every drive after the SD card was lost. Chain modes eject from the end of the chain first
+static void ejectAllDrivesForCardLoss() {
+    WebJob job = {};
+    job.doneSem = xSemaphoreCreateBinary();
+    if (!job.doneSem) return;
+    for (int i = 3; i >= 0; i--) {
+        if (!isValidDriveForMode(i, configSettings.emulMode) || !isDriveBusy(i)) continue;
+        job.type = JOB_EJECT;
+        job.drive = i;
+        job.flag = true;
+        job.ok = false;
+        job.abandoned = false;
+        job.completed = false;
+        job.err[0] = '\0';
+        executeJobInSdTask(&job);
+        xSemaphoreTake(job.doneSem, 0);
+        if (!job.ok) webLog("Drive %d eject failed: %s", i + 1, job.err);
+    }
+    vSemaphoreDelete(job.doneSem);
+}
+
+static bool allDrivesClosed() {
+    for (int i = 0; i < 4; i++) {
+        if (isDriveBusy(i)) return false;
+    }
+    return true;
+}
+
+// The S3 CAM has no card detect pin, so poll the card while the drives are idle.
 // On loss, eject every drive so no image keeps writing to sectors mapped from the old card.
 static void sdCardCheck() {
+    static uint8_t s_sdFailCount = 0;
+    static bool s_remountBlockedLogged = false;
     uint32_t now = millis();
-    if ((now - s_sdCheckMs) < 1000) return;
+    // Check once a second, and sooner after a failed check
+    uint32_t interval = (s_sdFailCount > 0 && !s_sdLost) ? 200 : 1000;
+    if ((now - s_sdCheckMs) < interval) return;
     s_sdCheckMs = now;
     if (!s_sdLost) {
-        if (sdCardPresent()) return;
+        if (sdCardPresent()) {
+            s_sdFailCount = 0;
+            return;
+        }
+        // One missed status reply is not a lost card. Three in a row are
+        if (++s_sdFailCount < 3) return;
+        s_sdFailCount = 0;
         webLog("SD card lost, ejecting all drives");
         if (s_uploadOpen) {
             s_uploadFile.close();
             s_uploadOpen = false;
         }
-        WebJob job = {};
-        job.doneSem = xSemaphoreCreateBinary();
-        if (job.doneSem) {
-            // Chain modes eject from the end of the chain first
-            for (int i = 3; i >= 0; i--) {
-                if (!isValidDriveForMode(i, configSettings.emulMode) || !diskMetadataPointers[i]->diskInserted) continue;
-                job.type = JOB_EJECT;
-                job.drive = i;
-                job.flag = true;
-                job.ok = false;
-                job.completed = false;
-                job.err[0] = '\0';
-                executeJobInSdTask(&job);
-                xSemaphoreTake(job.doneSem, 0);
-                if (!job.ok) webLog("Drive %d eject failed: %s", i + 1, job.err);
-            }
-            vSemaphoreDelete(job.doneSem);
+        // Forget the staging file name, so nothing is removed on a card put in later
+        s_uploadPath[0] = '\0';
+        s_uploadDest[0] = '\0';
+        if (s_dlOpen) {
+            s_dlFile.close();
+            s_dlOpen = false;
         }
         s_sdLost = true;
+        s_remountBlockedLogged = false;
+        ejectAllDrivesForCardLoss();
         updateStatusSnapshot(true, 50);
         return;
+    }
+    // A drive that still holds an image keeps a sector map of the old card, and would write
+    // to those sectors on the new one. So remount only once every drive is closed
+    if (!allDrivesClosed()) {
+        ejectAllDrivesForCardLoss();
+        if (!allDrivesClosed()) {
+            if (!s_remountBlockedLogged) {
+                webLog("SD card remount waits for every drive to close");
+                s_remountBlockedLogged = true;
+            }
+            return;
+        }
     }
     if (sdCardRemount()) {
         s_sdLost = false;
