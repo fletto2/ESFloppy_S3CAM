@@ -191,7 +191,11 @@
     </div>
     <div class="alert danger">
       <strong>NEVER CONNECT DB-19 +5V WITH USB PLUGGED IN</strong>
-      DB-19 Pin 6 (<span class="mono">+5V</span>) feeds the S3 CAM <span class="mono">+5V</span> pin directly. Unplug USB before plugging into the Apple host, or switch/disconnect Pin 6 during USB bench use.
+      DB-19 Pin 6 (<span class="mono">+5V</span>) feeds the S3 CAM <span class="mono">+5V</span> pin directly. Unplug USB before plugging into the Apple host. For USB bench work, unplug the whole harness from the host, not only Pin 6: a USB-powered board back-powers a host that is off, and a host that is on back-powers an unpowered board through the GPIOs. A diode from Pin 6 (anode) to the board's +5V (cathode), as on Alex's PCB, keeps USB and host +5V apart.
+    </div>
+    <div class="alert danger">
+      <strong>UNPLUG THE CAMERA RIBBON</strong>
+      Every drive signal GPIO (<span class="mono">4 to 14, 17, 18</span>) is also a camera bus pin. Remove the camera module before wiring and leave it out.
     </div>
     <div class="alert">
       <strong>DO NOT TIE DB-19 PIN 4 TO GROUND</strong>
@@ -338,7 +342,9 @@
       <div class="note-box">
         <h3>Signal Levels &amp; Direct Wiring</h3>
         <ul>
-          <li>No level shifters or series resistors (matches stock ESFloppy PCB v2.0).</li>
+          <li>No level shifters, the same as the stock ESFloppy PCB: the host drives 3.3V GPIOs from 5V logic.</li>
+          <li>The stock PCB (v2.0 and v2.1) has 240 ohm series resistors on <span class="mono">/ENABLE2</span>, <span class="mono">PWM/WRPROT</span> and <span class="mono">HDS</span>, and a 1N4001 on the floppy +5V. To match it, add 240 ohm in series with <span class="mono">GPIO 14</span>, <span class="mono">GPIO 6</span> and <span class="mono">GPIO 8</span>, and a diode from DB-19 Pin 6 to the board's <span class="mono">+5V</span>.</li>
+          <li>On a ribbon harness, IDC conductor 3 is grounded. That is right for Alex's DB-19 Adapter only: on his Apple /// Adapter conductor 3 carries <span class="mono">/ENABLE3</span>, so do not reuse this harness with it.</li>
           <li>All 12 active DB-19 signals sit on Side 1 (<span class="mono">GPIO 4 to 14, 17</span>), leaving Side 2 free except one flying lead for <span class="mono">GND</span>.</li>
           <li><span class="mono">GPIO 18</span> (<span class="mono">MT0_ENABLE3</span>) is on Side 1 for Apple /// only. Leave it unconnected on DB-19.</li>
           <li>Never use strapping pins <span class="mono">0, 3, 45, 46</span>, PSRAM <span class="mono">35 to 37</span>, or SDMMC <span class="mono">38 to 40</span>.</li>

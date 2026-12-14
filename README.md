@@ -24,7 +24,11 @@ This is a fork of ESFloppy by Alex Anderson-McLeod ([alexthecat123](https://gith
 
 ## Hardware
 
-Solder the S3 CAM board to a DB-19 cable taken from an Apple drive, or to a 20-pin IDC ribbon that plugs into Alex's DB-19 Adapter. `db19_wiring.html` has both harnesses drawn from the bottom (solder side) of the board, with a checkoff sheet. No level shifters or series resistors are used.
+Solder the S3 CAM board to a DB-19 cable taken from an Apple drive, or to a 20-pin IDC ribbon that plugs into Alex's DB-19 Adapter. `db19_wiring.html` has both harnesses drawn from the bottom (solder side) of the board, with a checkoff sheet.
+
+Unplug the camera ribbon from the board before you wire it, and leave it out. Every GPIO the drive signals use (4 to 14, 17, 18) is also a camera bus pin, so a fitted camera drives the same lines as the host and the board.
+
+There are no level shifters: the GPIOs are 3.3V and the host drives some of them from 5V logic, the same as on Alex's board. Unlike Alex's board, this harness also has no series resistors and no diode on the +5V. His PCB (v2.0 and v2.1) has 240 ohm resistors in series with /ENABLE2, PWM/WRPROT and HDS, and a 1N4001 between the floppy +5V and the board's 5V rail. To match it, put a 240 ohm resistor in series with GPIO 14, GPIO 6 and GPIO 8, and a diode (1N4001, or a Schottky such as 1N5817 for less voltage drop) from DB-19 pin 6, anode, to the board's +5V pin, cathode. GPIO 6 is driven as an output in Disk II and SmartPort modes, and the resistor limits the current if it ever fights the host.
 
 Alex's PCB and adapter files (Gerbers, BOM and pick and place) and his stock firmware are in [his repo](https://github.com/alexthecat123/ESFloppy), in `hardware/` and `build/`.
 
@@ -32,7 +36,9 @@ GPIO 35 to 40 (PSRAM and SD card) and GPIO 48 (RGB LED) cannot be used for drive
 
 The board runs from the host's +5V on the DB-19. Add a bulk capacitor across the 5V rail for the WiFi current bursts if you have stability issues.
 
-BEWARE: never plug in USB while the DB-19 +5V is connected. USB is for the first flash and bench testing only!
+BEWARE: never plug in USB while the DB-19 +5V is connected. Without the diode, USB power and the host's +5V are wired straight together. USB is for the first flash and bench testing only! Alex's manual below says a USB cable doesn't hurt anything. That is true of his board, which has the diode, but not of this harness.
+
+For bench work on USB, unplug the whole harness from the host, not only pin 6: a board powered from USB drives the host's input lines while the host is off, and a host that is on feeds 5V into an unpowered board through its GPIO pins. Power both from the host, or neither.
 
 ## WiFi
 
@@ -54,9 +60,9 @@ arduino-cli compile -b esp32:esp32:esp32s3:EventsCore=0,PSRAM=opi --build-proper
 python pack_fw.py out/ESFloppy.ino.bin esfloppy_s3cam_fw.bin
 ```
 
-`EventsCore=0` keeps the WiFi events off the core that runs the drive loop. `PSRAM=opi` is needed for the web buffers. The `-ffile-prefix-map` options replace the build machine's folder names in the firmware with fixed ones, and `runtime.os=any` and `SOURCE_DATE_EPOCH=0` pin the host OS name and the compile date that the core puts in the firmware, so the same source gives the same firmware on any machine. arduino-cli fills in the `{...}` parts. On Windows, use `set SOURCE_DATE_EPOCH=0` (cmd) or `$env:SOURCE_DATE_EPOCH=0` (PowerShell) in place of `export`. `export/verify_build.py` rebuilds this way and compares the result with `build/s3cam/esfloppy_fw.bin`.
+`EventsCore=0` keeps the WiFi events off the core that runs the drive loop. `PSRAM=opi` is needed for the web buffers. The `-ffile-prefix-map` options replace the build machine's folder names in the firmware with fixed ones, and `runtime.os=any` and `SOURCE_DATE_EPOCH=0` pin the host OS name and the compile date that the core puts in the firmware, so the same source gives the same firmware on any machine. arduino-cli fills in the `{...}` parts. On Windows, use `set SOURCE_DATE_EPOCH=0` (cmd) or `$env:SOURCE_DATE_EPOCH=0` (PowerShell) in place of `export`. `export/verify_build.py` rebuilds this way and compares the result with `build/s3cam/esfloppy_s3cam_fw.bin`.
 
-For the first flash, plug the USB-C port marked TTL into the PC and upload with `arduino-cli upload` using the same board settings. If it cannot enter download mode, hold BOOT, press RESET, then let go of BOOT. After that, update from the Settings tab with the packed file, or copy it to the root of the SD card as `esfloppy_s3cam_fw.bin`. The board also reads `esfloppy_fw.bin`, the stock file name. A ready-made `build/s3cam/esfloppy_fw.bin` is in this repo.
+For the first flash, plug the USB-C port marked TTL into the PC and upload with `arduino-cli upload` using the same board settings. If it cannot enter download mode, hold BOOT, press RESET, then let go of BOOT. After that, update from the Settings tab with the packed file, or copy it to the root of the SD card as `esfloppy_s3cam_fw.bin`. The board also reads `esfloppy_fw.bin`, the stock file name. A ready-made `build/s3cam/esfloppy_s3cam_fw.bin` is in this repo. Never copy it to a stock ESFloppy's SD card under the stock name `esfloppy_fw.bin`: Alex's 2.0 firmware does not check the board marker and would install it, and the stock board then needs a USB reflash.
 
 Stock ESFloppy and S3 CAM update files have the same header, so each firmware carries a board marker string, and the board only installs firmware with its own marker. A stock ESFloppy file on the SD card is left alone, and the web page refuses it. Firmware older than 2.0.10 has no marker, so a board running 2.0.10 or later does not go back to it by update; flash it over USB.
 
