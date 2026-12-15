@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FIRMWARE_VERSION "2.0.13"
+#define FIRMWARE_VERSION "2.0.14"
 
 // Firmware Changelog:
 // 1.0 - Initial release
@@ -21,6 +21,7 @@
 // 2.0.11 - S3 CAM web file guards catch FAT name aliases, WiFi file hidden, safe overwrite uploads, SD card loss and update fixes
 // 2.0.12 - S3 CAM upload replace undone after a power loss or pulled card, no mount of an image being downloaded
 // 2.0.13 - S3 CAM upload replace in one step that a power loss cannot split, chunked uploads refused, WiFi save and reconnect fixes
+// 2.0.14 - S3 CAM upload recovery keeps everything after a read error, and never applies an upload reported as failed
 
 struct FirmwareUpdateHeader {
     char magicString[8]; // A magic string "ESFloppy" that identifies this as an ESFloppy firmware update file
