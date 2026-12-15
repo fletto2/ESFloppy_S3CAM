@@ -20,6 +20,11 @@
 #include "WebFonts.h"
 
 extern SdFat32 SDCard;
+#if USE_SDMMC
+extern SdCardInterface* card;
+#else
+extern SdCard* card;
+#endif
 extern File32 disk[4];
 extern DiskConfig diskAssignments;
 extern ConfigSettings configSettings;
@@ -43,6 +48,8 @@ static char s_wifiSsid[65] = {0};
 static char s_wifiPass[65] = {0};
 static volatile uint8_t s_lastDiscReason = 0;
 static volatile bool s_discEventPending = false;
+static volatile uint32_t s_lastDiscMs = 0;
+static uint32_t s_lastWifiRetryMs = 0;
 static bool s_pendingWifiLog = false;
 static char s_pendingWifiReason[96] = {0};
 static uint32_t s_lastWifiLogMs = 0;
@@ -364,16 +371,16 @@ static bool isPathOrDescendantMounted(const char* path) {
 // settings: it is not listed, and cannot be downloaded, mounted, renamed, deleted or uploaded over
 static const char kWifiFilePath[] = "/esfloppy_wifi.txt";
 
-// Regular uploads are written to this hidden file, then renamed over the target when complete,
-// so a failed or cut off upload never leaves a truncated file in place of the old one
-static const char kUploadTempPath[] = "/.esfloppy_upload.tmp";
-// The replaced file is parked here while the new one is renamed into place
-static const char kUploadOldPath[] = "/.esfloppy_upload.old";
-// Holds the target path while its old file is parked, so a replace cut off by a power
-// loss or a pulled card can be undone at the next start
-static const char kUploadJournalPath[] = "/.esfloppy_upload.dst";
-// Web firmware updates are staged here, then renamed to FW_UPDATE_FILE
-static const char kFwTempPath[] = "/esfloppy_fw.tmp";
+// Regular uploads are written to this file, then put in place of the target when complete,
+// so a failed or cut off upload never leaves a truncated file in place of the old one.
+// The work files have 8.3 names: a long name takes more directory entries, and SdFat can no longer
+// find a name whose entries were only partly removed when the power went
+static const char kUploadTempPath[] = "/esf_up.tmp";
+// Web firmware updates are staged here, then put in place as FW_UPDATE_FILE
+static const char kFwTempPath[] = "/esf_fw.tmp";
+// Says which staged file goes where while it is put in place, so the step can be finished at the
+// next start if the power or the card goes in the middle of it
+static const char kUploadJournalPath[] = "/esf_up.jnl";
 
 // True when two canonical paths name the same entry, by name or on the card
 static bool isSameEntry(const char* canonA, const char* canonB) {
@@ -392,8 +399,8 @@ static bool isWifiFile(const char* canon) {
 
 // The upload or firmware staging files, which only the upload code may touch
 static bool isUploadWorkFile(const char* canon) {
-    return isSameEntry(canon, kUploadTempPath) || isSameEntry(canon, kUploadOldPath) ||
-           isSameEntry(canon, kUploadJournalPath) || isSameEntry(canon, kFwTempPath);
+    return isSameEntry(canon, kUploadTempPath) || isSameEntry(canon, kFwTempPath) ||
+           isSameEntry(canon, kUploadJournalPath);
 }
 
 // True when a download is reading this file. Deleting or replacing it would free the
@@ -617,6 +624,7 @@ static const char* wifiDisconnectReasonStr(uint8_t reason) {
 static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
         s_lastDiscReason = info.wifi_sta_disconnected.reason;
+        s_lastDiscMs = millis();
         s_discEventPending = true;
     } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
         s_discEventPending = false;
@@ -982,6 +990,17 @@ static esp_err_t rejectUpload(httpd_req_t* req, const char* errMsg, int code, ui
     return sendJsonErr(req, errMsg, code);
 }
 
+// The server reads a body only by its Content-Length, in 32 bits. A request without one (chunked)
+// looks empty to it, and one of 4 GB or more looks shorter than it is
+static bool hasUsableContentLength(httpd_req_t* req) {
+    char val[24];
+    if (httpd_req_get_hdr_value_len(req, "Content-Length") == 0 ||
+        httpd_req_get_hdr_value_str(req, "Content-Length", val, sizeof(val)) != ESP_OK) {
+        return false;
+    }
+    return strtoull(val, nullptr, 10) == (unsigned long long)req->content_len;
+}
+
 static esp_err_t handleUploadCommon(httpd_req_t* req, const char* destPath, bool isFwUpdate, bool forceFw, bool overwrite) {
     UploadGuard guard;
     if (!guard.locked) {
@@ -1020,7 +1039,7 @@ static esp_err_t handleUploadCommon(httpd_req_t* req, const char* destPath, bool
         }
     }
 
-    // The data goes to a staging file first. JOB_UPLOAD_END renames it over the target
+    // The data goes to a staging file first. JOB_UPLOAD_END puts it in place of the target
     const char* stagePath = isFwUpdate ? kFwTempPath : kUploadTempPath;
     char errMsg[128] = {0};
     WebJob* beginJob = new WebJob();
@@ -1215,6 +1234,12 @@ static esp_err_t handleUploadCommon(httpd_req_t* req, const char* destPath, bool
 }
 
 static esp_err_t handleUpload(httpd_req_t* req) {
+    if (!hasUsableContentLength(req)) {
+        // Such an upload would replace the file with an empty or cut off one
+        httpd_resp_set_hdr(req, "Connection", "close");
+        sendJsonErr(req, "Upload needs a Content-Length below 4 GB");
+        return ESP_FAIL; // Closes the connection, the rest of the body cannot be told from a request
+    }
     char* path = (char*)ps_malloc(512);
     if (!path) path = (char*)malloc(512);
     if (!path) return sendJsonErr(req, "Out of memory", 503);
@@ -1569,6 +1594,10 @@ static esp_err_t handleWs(httpd_req_t* req) {
 static bool isHiddenEntry(FatFile& entry, const char* name, bool inRoot) {
     if (!name || name[0] == '\0' || name[0] == '.') return true;
     if (inRoot && strcasecmp(name, kWifiFilePath + 1) == 0) return true;
+    if (inRoot && (strcasecmp(name, kUploadTempPath + 1) == 0 || strcasecmp(name, kFwTempPath + 1) == 0 ||
+                   strcasecmp(name, kUploadJournalPath + 1) == 0)) {
+        return true;
+    }
     if (entry.isHidden() || entry.isSystem()) return true;
     if (strcasecmp(name, "System Volume Information") == 0) return true;
     if (strcasecmp(name, "$RECYCLE.BIN") == 0) return true;
@@ -1600,6 +1629,18 @@ static const char* openResultStr(OpenResult res) {
 
 // Checks that an upload may write to the target canon, at the start and again at the end
 static bool checkUploadTarget(const char* canon, bool overwrite, char* err, size_t errSize) {
+    // Refuse a name that SdFat cannot create now, not after all the data was sent
+    const char* name = strrchr(canon, '/') + 1;
+    if (strlen(name) > 255) {
+        snprintf(err, errSize, "File name too long");
+        return false;
+    }
+    for (const char* c = name; *c; c++) {
+        if ((unsigned char)*c >= 0x80 || strchr("\"*:<>?|", *c)) {
+            snprintf(err, errSize, "File name must be plain ASCII without \" * : < > ? |");
+            return false;
+        }
+    }
     if (isWifiFile(canon) || isUploadWorkFile(canon)) {
         snprintf(err, errSize, "Protected file");
         return false;
@@ -1642,100 +1683,241 @@ static bool checkUploadTarget(const char* canon, bool overwrite, char* err, size
     return true;
 }
 
-static bool writeUploadJournal(const char* dest) {
-    File32 j;
-    if (!j.open(kUploadJournalPath, O_WRONLY | O_CREAT | O_TRUNC)) return false;
-    size_t n = strlen(dest);
-    bool ok = (j.write(dest, n) == n) && j.sync();
-    j.close();
-    if (!ok) SDCard.remove(kUploadJournalPath);
+// Cluster that starts at a sector given by FatFile::firstSector(). An empty file has none
+static uint32_t sectorToCluster(uint32_t sector) {
+    return sector ? ((sector - SDCard.dataStartSector()) >> SDCard.sectorsPerClusterShift()) + 2 : 0;
+}
+
+// What a directory entry says about a file: where its data starts and how long it is
+struct EntryData {
+    bool exists;
+    bool isFile;
+    uint32_t sector;
+    uint32_t size;
+};
+
+static EntryData readEntryData(const char* canon) {
+    EntryData d = {};
+    FatFile f;
+    if (f.open(canon, O_RDONLY)) {
+        d.exists = true;
+        d.isFile = f.isFile();
+        d.sector = f.firstSector();
+        d.size = d.isFile ? f.fileSize() : 0;
+        f.close();
+    }
+    return d;
+}
+
+static bool sameData(const EntryData& d, uint32_t sector, uint32_t size) {
+    return d.exists && d.isFile && d.sector == sector && d.size == size;
+}
+
+// True when the clusters of an existing file are marked free. SdFat frees them before it deletes
+// the entry, so a power loss in a remove leaves this. Other files may take those clusters, and
+// SdFat can neither remove nor truncate such a file
+static bool chainIsFreed(uint32_t firstSector) {
+    uint32_t next = 1;
+    return firstSector != 0 && SDCard.dbgFat(sectorToCluster(firstSector), &next) == 1 && next == 0;
+}
+
+// The card sector that holds the directory entry number dirIndex of canon's folder, or 0
+static uint32_t findEntrySector(const char* canon, uint32_t dirIndex) {
+    uint32_t sectorInDir = dirIndex / (512 / sizeof(DirFat_t));
+    uint32_t cluster = 0;
+    const char* slash = strrchr(canon, '/');
+    if (!slash) return 0;
+    if (slash != canon) {
+        char parent[512];
+        size_t parentLen = (size_t)(slash - canon);
+        if (parentLen >= sizeof(parent)) return 0;
+        memcpy(parent, canon, parentLen);
+        parent[parentLen] = '\0';
+        FatFile dir;
+        if (dir.open(parent, O_RDONLY) && dir.isDir()) cluster = sectorToCluster(dir.firstSector());
+        dir.close();
+    } else if (SDCard.fatType() == 32) {
+        cluster = SDCard.rootDirStart();
+    } else {
+        // The FAT16 root folder is not in a cluster chain
+        return SDCard.rootDirStart() + sectorInDir;
+    }
+    for (uint32_t skip = sectorInDir >> SDCard.sectorsPerClusterShift(); skip > 0 && cluster >= 2; skip--) {
+        uint32_t next = 0;
+        if (SDCard.dbgFat(cluster, &next) != 1) return 0;
+        cluster = next;
+    }
+    if (cluster < 2) return 0;
+    return SDCard.dataStartSector() + ((cluster - 2) << SDCard.sectorsPerClusterShift()) +
+           (sectorInDir & (SDCard.sectorsPerCluster() - 1));
+}
+
+// Points an existing file at other data, in one sector write, so a power loss leaves either the
+// old or the new state. SdFat has no call for this. The file must not be open. Nothing is written
+// unless the sector read back holds the very entry that SdFat sees
+static bool setEntryData(const char* canon, uint32_t firstSector, uint32_t size) {
+    static uint8_t buf[512] __attribute__((aligned(4)));
+    FatFile f;
+    if (!f.open(canon, O_RDONLY)) return false;
+    DirFat_t current;
+    bool ok = f.isFile() && f.dirEntry(&current);
+    uint32_t dirIndex = f.dirIndex();
+    f.close();
+    if (!ok) return false;
+    uint32_t sector = findEntrySector(canon, dirIndex);
+    // Write back and drop SdFat's sector cache, so it reads the changed entry from the card
+    if (sector == 0 || !SDCard.cacheClear() || !card->readSector(sector, buf)) return false;
+    DirFat_t* entry = (DirFat_t*)buf + dirIndex % (512 / sizeof(DirFat_t));
+    if (memcmp(entry, &current, sizeof(current)) != 0) return false;
+    uint32_t cluster = sectorToCluster(firstSector);
+    setLe16(entry->firstClusterLow, (uint16_t)(cluster & 0xFFFF));
+    setLe16(entry->firstClusterHigh, (uint16_t)(cluster >> 16));
+    setLe32(entry->fileSize, size);
+    return card->writeSector(sector, buf);
+}
+
+// Removes an upload work file. If its clusters are free already, or belong to the file sharedWith
+// as well, only the entry goes
+static bool dropWorkFile(const char* path, const char* sharedWith) {
+    EntryData d = readEntryData(path);
+    if (!d.exists) return true;
+    bool entryOnly = chainIsFreed(d.sector) ||
+                     (sharedWith && d.sector != 0 && readEntryData(sharedWith).sector == d.sector);
+    if (entryOnly && !setEntryData(path, 0, 0)) return false;
+    return SDCard.remove(path);
+}
+
+// The contents of kUploadJournalPath
+struct UploadJournal {
+    char magic[8];
+    uint32_t newSector; // The staged data
+    uint32_t newSize;
+    uint32_t oldSector; // What the target held before, 0 and 0 if it was made for this upload
+    uint32_t oldSize;
+    uint32_t isFw;      // The staging file is kFwTempPath, not kUploadTempPath
+    char dest[512];
+};
+static const char kJournalMagic[8] = "ESFUPJ1";
+static UploadJournal s_journal; // Only used on the SD task. Too big for its stack
+
+static bool writeUploadJournal(const UploadJournal& j) {
+    if (!dropWorkFile(kUploadJournalPath, nullptr)) return false;
+    File32 f;
+    if (!f.open(kUploadJournalPath, O_WRONLY | O_CREAT | O_EXCL)) return false;
+    bool ok = (f.write(&j, sizeof(j)) == sizeof(j)) && f.sync();
+    f.close();
+    if (!ok) dropWorkFile(kUploadJournalPath, nullptr);
     return ok;
 }
 
-// Finishes or undoes a replace that a power loss or a pulled card stopped part way, using the
-// target path in the journal. A parked old file is removed only once the new one is in place,
-// and is kept when its target is not known: it may be the only copy of the user's file
-static void recoverInterruptedUpload() {
-    if (!SDCard.exists(kUploadOldPath)) {
-        // Nothing parked, so the journal is left over from a replace that got through
-        if (SDCard.exists(kUploadJournalPath)) SDCard.remove(kUploadJournalPath);
-        return;
-    }
-    char dest[512] = {0};
-    File32 j;
-    if (j.open(kUploadJournalPath, O_RDONLY)) {
-        int n = j.read(dest, sizeof(dest) - 1);
-        dest[(n > 0) ? n : 0] = '\0';
-        j.close();
-    }
-    char canon[512];
-    if (!dest[0] || !canonicalizePath(dest, canon, sizeof(canon)) || strcmp(canon, "/") == 0) {
-        webLog("Upload recovery: %s kept, its target is not known", kUploadOldPath);
-        return;
-    }
-    FatFile destFile;
-    FatFile oldFile;
-    bool destExists = destFile.open(canon, O_RDONLY);
-    bool sameFile = oldFile.open(kUploadOldPath, O_RDONLY) && sameFatEntry(destFile, oldFile);
-    destFile.close();
-    oldFile.close();
-    if (destExists) {
-        if (sameFile) {
-            // Cut off inside the rename, so both names hold one file. Removing either would free it
-            webLog("Upload recovery: %s and %s are one file, kept", kUploadOldPath, canon);
-            return;
-        }
-        // The new file got in place, so the parked old one is not needed
-        if (!SDCard.remove(kUploadOldPath)) return;
-        webLog("Upload recovery: replaced %s", canon);
-    } else {
-        // Cut off before the new file got in place: put the old one back
-        if (!SDCard.rename(kUploadOldPath, canon)) {
-            webLog("Upload recovery: cannot put %s back", canon);
-            return;
-        }
-        webLog("Upload recovery: put %s back", canon);
-    }
-    SDCard.remove(kUploadJournalPath);
+static bool readUploadJournal(UploadJournal* j) {
+    File32 f;
+    if (!f.open(kUploadJournalPath, O_RDONLY)) return false;
+    bool ok = (f.fileSize() == sizeof(*j)) && (f.read(j, sizeof(*j)) == (int)sizeof(*j));
+    f.close();
+    return ok && memcmp(j->magic, kJournalMagic, sizeof(kJournalMagic)) == 0 &&
+           j->dest[0] == '/' && memchr(j->dest, '\0', sizeof(j->dest)) != nullptr;
 }
 
-// Puts the complete staging file in place of dest. An old dest is parked under
-// kUploadOldPath until the new file is in place, and put back if that fails
+// Makes the empty file that a new upload goes to
+static bool makeEmptyTarget(const char* dest) {
+    File32 f;
+    bool made = f.open(dest, O_WRONLY | O_CREAT | O_EXCL) && f.sync();
+    if (made && !readEntryData(dest).exists) {
+        // Long name entries left here by a power loss hide the next entry of the same name
+        // from SdFat. A second one is found, so make that and remove the hidden one
+        File32 second;
+        made = second.open(dest, O_WRONLY | O_CREAT | O_EXCL) && second.sync();
+        second.close();
+        f.remove();
+    }
+    f.close();
+    return made;
+}
+
+// Swaps the data of the staging file and the target. True once the target holds the new data.
+// The staging file then holds the old data
+static bool swapInStagedFile(const UploadJournal& j) {
+    // This write is the step that counts. Between it and the next one both names hold the new data
+    setEntryData(j.dest, j.newSector, j.newSize);
+    if (!sameData(readEntryData(j.dest), j.newSector, j.newSize)) return false;
+    setEntryData(j.isFw ? kFwTempPath : kUploadTempPath, j.oldSector, j.oldSize);
+    return true;
+}
+
+// Removes the staging file and the journal after the swap, or after it failed. The journal goes
+// last: it is what says that the staging file and the target may share their data
+static bool clearUpload(const UploadJournal& j) {
+    return dropWorkFile(j.isFw ? kFwTempPath : kUploadTempPath, j.dest) && dropWorkFile(kUploadJournalPath, nullptr);
+}
+
+// Finishes putting an upload in place that a power loss or a pulled card stopped part way. The
+// journal is written only after all the data is on the card, so the upload itself is complete.
+// If the target changed since then (the card was in a computer, or a drive holds it), the target
+// stays as it is
+static void recoverInterruptedUpload() {
+    if (readUploadJournal(&s_journal)) {
+        const UploadJournal& j = s_journal;
+        const char* stagePath = j.isFw ? kFwTempPath : kUploadTempPath;
+        EntryData stage = readEntryData(stagePath);
+        EntryData dest = readEntryData(j.dest);
+        bool stageIsNew = sameData(stage, j.newSector, j.newSize) && !chainIsFreed(stage.sector);
+        if (stageIsNew && sameData(dest, j.oldSector, j.oldSize)) {
+            if (!isPathMounted(j.dest) && !isBeingDownloaded(j.dest)) {
+                bool ok = swapInStagedFile(j);
+                webLog("Upload recovery: %s %s", ok ? "finished" : "cannot finish", j.dest);
+            }
+        } else if (stageIsNew && !sameData(dest, j.newSector, j.newSize)) {
+            // The target was changed, moved or removed. If that was after the first write of the
+            // swap, a file under another name holds the new data too, so do not free it
+            webLog("Upload recovery: %s changed, the upload is dropped", j.dest);
+            if (!setEntryData(stagePath, 0, 0)) return;
+        }
+        if (!clearUpload(j)) {
+            webLog("Upload recovery: cannot clean up after %s", j.dest);
+            return;
+        }
+    }
+    // A remove that was cut off leaves an entry for clusters that are free. Clear it before
+    // anything else on the card takes them
+    const char* const workFiles[] = {kUploadTempPath, kFwTempPath};
+    for (const char* path : workFiles) {
+        if (chainIsFreed(readEntryData(path).sector)) dropWorkFile(path, nullptr);
+    }
+    dropWorkFile(kUploadJournalPath, nullptr);
+}
+
+// Puts the complete staging file in place of dest. The old file is complete until one sector
+// write makes the new one take its place
 static bool finishUpload(const char* stage, const char* dest, bool overwrite, char* err, size_t errSize) {
     // A drive may have mounted the old file while the upload ran
     if (!checkUploadTarget(dest, overwrite, err, errSize)) return false;
-    bool replacing = SDCard.exists(dest);
-    if (replacing) {
-        if (SDCard.exists(kUploadOldPath)) {
-            // Left by a replace that was cut off. It may be the only copy of a file, so
-            // never just remove it
-            recoverInterruptedUpload();
-            if (SDCard.exists(kUploadOldPath)) {
-                snprintf(err, errSize, "Cannot replace file (%s in the way)", kUploadOldPath + 1);
-                return false;
-            }
-        }
-        if (!writeUploadJournal(dest)) {
-            snprintf(err, errSize, "Cannot replace file");
-            return false;
-        }
-        if (!SDCard.rename(dest, kUploadOldPath)) {
-            SDCard.remove(kUploadJournalPath);
-            snprintf(err, errSize, "Cannot replace file");
-            return false;
-        }
-    }
-    if (!SDCard.rename(stage, dest)) {
-        // If the old file cannot go back now, the journal puts it back at the next start
-        if (replacing && SDCard.rename(kUploadOldPath, dest)) SDCard.remove(kUploadJournalPath);
-        snprintf(err, errSize, "Failed to finalize file");
+    EntryData staged = readEntryData(stage);
+    bool isNewFile = !SDCard.exists(dest);
+    if (!staged.isFile || (isNewFile && !makeEmptyTarget(dest))) {
+        snprintf(err, errSize, "Cannot create file");
         return false;
     }
-    if (replacing) {
-        // Old file first: a journal with no parked file is harmless, the other way round is not
-        if (SDCard.remove(kUploadOldPath)) SDCard.remove(kUploadJournalPath);
+    EntryData old = readEntryData(dest);
+    UploadJournal& j = s_journal;
+    memset(&j, 0, sizeof(j));
+    memcpy(j.magic, kJournalMagic, sizeof(j.magic));
+    j.newSector = staged.sector;
+    j.newSize = staged.size;
+    j.oldSector = old.sector;
+    j.oldSize = old.size;
+    j.isFw = (strcmp(stage, kFwTempPath) == 0);
+    strlcpy(j.dest, dest, sizeof(j.dest));
+    bool ok = false;
+    if (writeUploadJournal(j)) {
+        ok = swapInStagedFile(j);
+        if (!clearUpload(j)) webLog("Upload: cannot clean up after %s, retried later", j.dest);
     }
-    return true;
+    if (!ok) {
+        snprintf(err, errSize, "Cannot save file (SD card full or failing)");
+        if (isNewFile && sameData(readEntryData(dest), 0, 0)) SDCard.remove(dest);
+    }
+    return ok;
 }
 
 static void executeJobInSdTask(WebJob* job) {
@@ -2159,10 +2341,17 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "Invalid path");
                 break;
             }
+            if (s_uploadOpen) { s_uploadFile.close(); s_uploadOpen = false; }
+            // A journal still here means an earlier upload could not be cleaned up. Its staging
+            // file may share its data with that upload's target, so it must not be truncated
+            if (SDCard.exists(kUploadJournalPath)) recoverInterruptedUpload();
             if (!checkUploadTarget(canon, job->overwrite, job->err, sizeof(job->err))) {
                 break;
             }
-            if (s_uploadOpen) { s_uploadFile.close(); s_uploadOpen = false; }
+            if (SDCard.exists(kUploadJournalPath) || !dropWorkFile(job->path2, nullptr)) {
+                snprintf(job->err, sizeof(job->err), "Cannot clear the last upload from the SD card");
+                break;
+            }
             if (!s_uploadFile.open(job->path2, O_WRONLY | O_CREAT | O_TRUNC)) {
                 snprintf(job->err, sizeof(job->err), "Cannot create file");
                 break;
@@ -2199,17 +2388,18 @@ static void executeJobInSdTask(WebJob* job) {
                 s_uploadOpen = false;
             }
             if (job->removePartial) {
-                if (s_uploadPath[0]) SDCard.remove(s_uploadPath);
+                if (s_uploadPath[0]) dropWorkFile(s_uploadPath, nullptr);
                 job->ok = true;
             } else if (!wasOpen || !s_uploadPath[0] || !s_uploadDest[0]) {
                 // The SD card was lost during the upload, which closed the file
                 snprintf(job->err, sizeof(job->err), "Upload interrupted");
             } else if (!synced) {
-                SDCard.remove(s_uploadPath);
+                dropWorkFile(s_uploadPath, nullptr);
                 snprintf(job->err, sizeof(job->err), "SD write failed");
             } else {
                 job->ok = finishUpload(s_uploadPath, s_uploadDest, s_uploadOverwrite, job->err, sizeof(job->err));
-                if (!job->ok) SDCard.remove(s_uploadPath);
+                // With a journal left, the next upload or start cleans up
+                if (!job->ok && !SDCard.exists(kUploadJournalPath)) dropWorkFile(s_uploadPath, nullptr);
             }
             s_uploadPath[0] = '\0';
             s_uploadDest[0] = '\0';
@@ -2300,7 +2490,8 @@ static void executeJobInSdTask(WebJob* job) {
             break;
         }
         case JOB_SAVE_WIFI: {
-            if (job->path1[0] == '\0' || strlen(job->path1) > 64 || strlen(job->path2) > 64 ||
+            // WiFi.begin() refuses an SSID of more than 32 bytes or a password of more than 64
+            if (job->path1[0] == '\0' || strlen(job->path1) > 32 || strlen(job->path2) > 64 ||
                 strchr(job->path1, '\r') || strchr(job->path1, '\n') ||
                 strchr(job->path2, '\r') || strchr(job->path2, '\n')) {
                 snprintf(job->err, sizeof(job->err), "Invalid WiFi credentials");
@@ -2311,12 +2502,15 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "Cannot write /esfloppy_wifi.txt");
                 break;
             }
-            f.print(job->path1);
-            f.print('\n');
-            f.print(job->path2);
-            f.print('\n');
-            f.sync();
+            char text[2 * 64 + 3];
+            size_t textLen = (size_t)snprintf(text, sizeof(text), "%s\n%s\n", job->path1, job->path2);
+            bool written = (f.write(text, textLen) == textLen) && f.sync();
             f.close();
+            if (!written) {
+                // No reboot then: the board would come up without WiFi
+                snprintf(job->err, sizeof(job->err), "Cannot write /esfloppy_wifi.txt, save it again");
+                break;
+            }
             job->ok = true;
             break;
         }
@@ -2561,6 +2755,15 @@ void webServerPoll(bool drivesIdle) {
                     "disconnected (%s, code %u)", wifiDisconnectReasonStr(r), (unsigned)r);
                 s_pendingWifiLog = true;
                 webLog("WiFi %s", s_pendingWifiReason);
+            }
+            // The core does not reconnect after every disconnect reason (not when the access
+            // point sends the station away with reason 8, or after a second AUTH_FAIL). Try
+            // again once it has been quiet for a minute, or the board stays off the network
+            const uint32_t kWifiRetryMs = 60000;
+            uint32_t now = millis();
+            if (!s_wifiConnecting && (now - s_lastDiscMs) >= kWifiRetryMs && (now - s_lastWifiRetryMs) >= kWifiRetryMs) {
+                s_lastWifiRetryMs = now;
+                WiFi.reconnect();
             }
         }
     }

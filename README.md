@@ -17,7 +17,7 @@ This is a fork of ESFloppy by Alex Anderson-McLeod ([alexthecat123](https://gith
 - Firmware update over WiFi. If the new firmware fails to start, or cannot get a WiFi address within 30 seconds of its first boot, the board rolls back to the old one.
 - Web jobs wait until the drives are idle, so WiFi never gets in the way of a disk transfer. A Mac polling an empty drive, or an Apple II boot ROM spinning an empty Disk II drive, does not count as busy.
 - The SD card can be pulled and put back while the board runs. All drives are ejected, and the card comes back without a reboot once every drive is closed. A card formatted with no partition table also works.
-- An upload over an existing file is written to a hidden staging file first, and replaces the old file only when it is complete, so a failed or cut off upload leaves the old file as it was. If the power or the card goes in the moment the new file takes the old one's place, the board puts the old file back at the next start, or when the card is put back. A mounted image cannot be replaced, renamed or deleted, also under another name for the same file (such as its 8.3 short name).
+- An upload over an existing file is written to a hidden staging file first, and replaces the old file only when it is complete, so a failed or cut off upload leaves the old file as it was. If the power or the card goes while the new file takes the old one's place, the board finishes the replace at the next start, or when the card is put back. File names must be plain ASCII. A mounted image cannot be replaced, renamed or deleted, also under another name for the same file (such as its 8.3 short name).
 - In Sony mode the file manager grays out 720K and 1.44MB images, because MFM disks are not currently supported by Alex's upstream code.
 - A wiring diagram and pinout for the board in `db19_wiring.html`. Open it in a browser.
 
@@ -43,7 +43,7 @@ For bench work on USB, unplug the whole harness from the host, not only pin 6: a
 
 ## WiFi
 
-Make a file named `esfloppy_wifi.txt` in the root of the SD card. Put the SSID on the first line and the password on the second. The board joins your network in station mode. There is no access point mode. If the board cannot join, it writes the reason to `esfloppy_wifi_log.txt` on the card.
+Make a file named `esfloppy_wifi.txt` in the root of the SD card. Put the SSID on the first line and the password on the second. The board joins your network in station mode. There is no access point mode. The SSID can be up to 32 characters long. If the network goes away, the board keeps trying to join it again. If the board cannot join, it writes the reason to `esfloppy_wifi_log.txt` on the card.
 
 The board prints `WiFi connected: <address>` on the USB serial port at 115200 baud. Open that address in a browser, or find it in your router. The board answers only when the browser uses its IP address or a name such as `esfloppy.local` (also `esfloppy`, `esfloppy.lan` and `esfloppy.home.arpa`). Any other name gets an error, so a web site cannot point its own name at the board and use it from your browser.
 

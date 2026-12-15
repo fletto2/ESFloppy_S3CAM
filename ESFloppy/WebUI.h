@@ -575,7 +575,11 @@ async function setWriteProtect(idx,on){
     await api("/api/wp?drive="+idx+"&on="+(on?1:0),{method:"POST"});
     toast(driveLabel(idx)+(on?" write-protected":" writable"));
     loadStatus();
-  }catch(e){toast(e.message,true); loadStatus();}
+  }catch(e){
+    toast(e.message,true);
+    lastDrivesSig=""; // Nothing changed on the board, so draw the checkbox as it was
+    loadStatus();
+  }
 }
 
 function renderCrumbs(){
@@ -607,11 +611,13 @@ function fmtSize(sz){
 }
 
 async function loadFiles(dir,manual){
-  curDir=dir||"/";
+  const reqDir=dir||"/";
+  curDir=reqDir;
   renderCrumbs();
   updateMountBanner();
   try{
-    const res=await api("/api/files?dir="+encodeURIComponent(curDir));
+    const res=await api("/api/files?dir="+encodeURIComponent(reqDir));
+    if(reqDir!==curDir) return; // Another folder was opened since, its list is on the way
     const list=Array.isArray(res)?res:(res.files||[]);
     lastFileList=list;
     if(res && res.truncated) toast("Listing truncated at "+list.length+" entries");
@@ -713,6 +719,8 @@ function uploadFile(){
   const inp=$("upload-file"), btn=$("up-btn");
   if(!inp.files.length) return toast("Choose a file first",true);
   const f=inp.files[0];
+  if(/[^\x20-\x7e]|["*:<>?|\\]/.test(f.name)) return toast('File name must be plain ASCII without " * : < > ? | \\',true);
+  if(f.size>4294967295) return toast("File too large for a FAT32 card",true);
   let overwrite=0;
   if(lastFileList.some(x=>!x.isDir && x.name.toLowerCase()===f.name.toLowerCase())){
     if(!confirm("Overwrite "+f.name+"?")) return;

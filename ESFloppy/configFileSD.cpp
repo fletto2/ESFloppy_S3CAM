@@ -49,6 +49,56 @@ void createEmptyConfig() {
     configFile.close(); // And then close it
 }
 
+#if defined(BOARD_S3CAM)
+// A save writes the whole new config to ESFLOPPY.NEW first, and only then over ESFloppy.cfg.
+// Both files are written in place, without a rename or a remove: SdFat needs several directory
+// writes for those, and a power loss between two of them can lose the config, leave two names on
+// one cluster chain, or leave a long name entry that hides the file of that name.
+// The name is plain 8.3, so making the file is one directory entry.
+// The first line says whether the content is complete. It is written last, in one sector.
+static const char kCfgNewPath[] = "ESFLOPPY.NEW";
+static const char kCfgHeader[] = "ESFloppy Config";       // complete: copy it to ESFloppy.cfg
+static const char kCfgHeaderDraft[] = "ESFloppy Draft ";  // not complete, or copied already (same length)
+static const char kCfgEndLine[] = "// End of new config"; // what follows is left from a longer save
+
+static bool markConfigNew(File32* newFile, const char* header) {
+    return newFile->seekSet(0) && newFile->write(header, sizeof(kCfgHeader) - 1) == sizeof(kCfgHeader) - 1 && newFile->sync();
+}
+
+// Copies a complete ESFLOPPY.NEW to ESFloppy.cfg: the last step of a save, and again at the next
+// read or save if the power went off during it
+static void finishConfigSave(FatFile* rootDir) {
+    File32 newFile;
+    if (!newFile.open(rootDir, kCfgNewPath, O_RDWR)) return;
+    char line[512];
+    uint32_t length = 0;
+    bool complete = newFile.fgets(line, sizeof(line)) > 0 && strncmp(line, kCfgHeader, sizeof(kCfgHeader) - 1) == 0;
+    while (complete) {
+        length = newFile.curPosition();
+        if (newFile.fgets(line, sizeof(line)) <= 0) {
+            complete = false; // No end line
+        } else if (strncmp(line, kCfgEndLine, sizeof(kCfgEndLine) - 1) == 0) {
+            break;
+        }
+    }
+    File32 configFile;
+    if (complete && newFile.seekSet(0) && configFile.open(rootDir, "ESFloppy.cfg", O_RDWR | O_CREAT)) {
+        bool ok = true;
+        for (uint32_t done = 0; ok && done < length;) {
+            uint32_t n = min(length - done, (uint32_t)sizeof(line));
+            ok = newFile.read(line, n) == (int)n && configFile.write(line, n) == n;
+            done += n;
+        }
+        if (ok && configFile.fileSize() > length) ok = configFile.truncate(length);
+        ok = ok && configFile.sync();
+        configFile.close();
+        // After an error it stays marked complete, and the next read or save tries again
+        if (ok) markConfigNew(&newFile, kCfgHeaderDraft);
+    }
+    newFile.close();
+}
+#endif
+
 // Validates that the specified image path is a valid disk image file and returns a status code for pathStatus accordingly
 // 0 means all is well, 1 means the path isn't set, 2 means it's set but the file doesn't exist, 3 means the file exists but is a duplicate of another image already loaded, and 4 means the file exists but is not contiguous
 // The 4 code (not contiguous) is no longer used since we now support fragmented files
@@ -140,6 +190,9 @@ void readConfigFile(DiskConfig* config) {
         // If we can't open the root directory, then just return the default empty config
         return;
     }
+#if defined(BOARD_S3CAM)
+    finishConfigSave(&rootDir);
+#endif
     // If that succeeds, then try to open the config file itself
     File32 configFile;
     if (!configFile.open(&rootDir, "ESFloppy.cfg", O_RDONLY)) {
@@ -286,6 +339,9 @@ void writeConfigFile(DiskConfig* config) {
     if (!rootDir.open("/")) {
         return;
     }
+#if defined(BOARD_S3CAM)
+    finishConfigSave(&rootDir);
+#endif
     File32 configFile;
     if (!configFile.open(&rootDir, "ESFloppy.cfg", O_RDWR)) {
         createEmptyConfig();
@@ -327,7 +383,11 @@ void writeConfigFile(DiskConfig* config) {
     // Here's that temp file
     File32 tempFile;
     // If we fail to open it, just return so that we don't clobber the original file later on
+#if defined(BOARD_S3CAM)
+    if (!tempFile.open(&rootDir, kCfgNewPath, O_CREAT | O_RDWR)) {
+#else
     if (!tempFile.open(&rootDir, "ESFloppy.temp", O_CREAT | O_TRUNC | O_RDWR)) {
+#endif
         // Don't forget to close the config file too
         configFile.close();
         return;
@@ -349,7 +409,12 @@ void writeConfigFile(DiskConfig* config) {
 #endif
     // Now read lines from the original file and write them to the temp one
     // We know the file always starts with ESFloppy Config, so just write that one manually
+#if defined(BOARD_S3CAM)
+    // But as a draft until everything else is on the card
+    tempFile.println(kCfgHeaderDraft);
+#else
     tempFile.println("ESFloppy Config");
+#endif
     while (true) {
         char lineBuffer[1030];
         if (configFile.fgets(lineBuffer, sizeof(lineBuffer)) <= 0) {
@@ -465,10 +530,20 @@ void writeConfigFile(DiskConfig* config) {
     }
 #endif
 
+#if defined(BOARD_S3CAM)
+    tempFile.println(kCfgEndLine);
+    configFile.close();
+    // After a write error or on a full card, the old ESFloppy.cfg stays
+    bool written = !tempFile.getWriteError() && tempFile.sync() && markConfigNew(&tempFile, kCfgHeader);
+    tempFile.close();
+    if (written) finishConfigSave(&rootDir);
+    rootDir.close();
+#else
     // And now we're done, so close and delete the original file
     configFile.close();
     rootDir.remove("ESFloppy.cfg");
     tempFile.rename("ESFloppy.cfg"); // Rename the temp file to ESFloppy.cfg
     tempFile.close(); // And close it too
+#endif
 }
     
