@@ -17,7 +17,7 @@ This is a fork of ESFloppy by Alex Anderson-McLeod ([alexthecat123](https://gith
 - Firmware update over WiFi. If the new firmware fails to start, or cannot get a WiFi address within 30 seconds of its first boot, the board rolls back to the old one.
 - Web jobs wait until the drives are idle, so WiFi never gets in the way of a disk transfer. A Mac polling an empty drive, or an Apple II boot ROM spinning an empty Disk II drive, does not count as busy.
 - The SD card can be pulled and put back while the board runs. All drives are ejected, and the card comes back without a reboot once every drive is closed. A card formatted with no partition table also works.
-- An upload over an existing file is written to a hidden staging file first, and replaces the old file only when it is complete, so a failed or cut off upload leaves the old file as it was. A mounted image cannot be replaced, renamed or deleted, also under another name for the same file (such as its 8.3 short name).
+- An upload over an existing file is written to a hidden staging file first, and replaces the old file only when it is complete, so a failed or cut off upload leaves the old file as it was. If the power or the card goes in the moment the new file takes the old one's place, the board puts the old file back at the next start, or when the card is put back. A mounted image cannot be replaced, renamed or deleted, also under another name for the same file (such as its 8.3 short name).
 - In Sony mode the file manager grays out 720K and 1.44MB images, because MFM disks are not currently supported by Alex's upstream code.
 - A wiring diagram and pinout for the board in `db19_wiring.html`. Open it in a browser.
 

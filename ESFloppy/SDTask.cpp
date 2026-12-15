@@ -934,6 +934,11 @@ void sdCardTask(void* params) {
             vTaskDelay(1);
         }
     }
+#if HAS_WIFI
+    // Undo a web upload that a power loss cut off while it replaced a file, before anything
+    // reads the card (the update file or a disk image may be the file it replaced)
+    webServerRecoverUpload();
+#endif
     // Now that we know we can talk to the SD card, check for a firmware update file and if it's present, update the firmware
     attemptFirmwareUpdate();
 #if defined(BOARD_S3CAM)

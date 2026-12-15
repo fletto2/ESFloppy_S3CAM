@@ -369,6 +369,9 @@ static const char kWifiFilePath[] = "/esfloppy_wifi.txt";
 static const char kUploadTempPath[] = "/.esfloppy_upload.tmp";
 // The replaced file is parked here while the new one is renamed into place
 static const char kUploadOldPath[] = "/.esfloppy_upload.old";
+// Holds the target path while its old file is parked, so a replace cut off by a power
+// loss or a pulled card can be undone at the next start
+static const char kUploadJournalPath[] = "/.esfloppy_upload.dst";
 // Web firmware updates are staged here, then renamed to FW_UPDATE_FILE
 static const char kFwTempPath[] = "/esfloppy_fw.tmp";
 
@@ -390,7 +393,7 @@ static bool isWifiFile(const char* canon) {
 // The upload or firmware staging files, which only the upload code may touch
 static bool isUploadWorkFile(const char* canon) {
     return isSameEntry(canon, kUploadTempPath) || isSameEntry(canon, kUploadOldPath) ||
-           isSameEntry(canon, kFwTempPath);
+           isSameEntry(canon, kUploadJournalPath) || isSameEntry(canon, kFwTempPath);
 }
 
 // True when a download is reading this file. Deleting or replacing it would free the
@@ -1639,6 +1642,63 @@ static bool checkUploadTarget(const char* canon, bool overwrite, char* err, size
     return true;
 }
 
+static bool writeUploadJournal(const char* dest) {
+    File32 j;
+    if (!j.open(kUploadJournalPath, O_WRONLY | O_CREAT | O_TRUNC)) return false;
+    size_t n = strlen(dest);
+    bool ok = (j.write(dest, n) == n) && j.sync();
+    j.close();
+    if (!ok) SDCard.remove(kUploadJournalPath);
+    return ok;
+}
+
+// Finishes or undoes a replace that a power loss or a pulled card stopped part way, using the
+// target path in the journal. A parked old file is removed only once the new one is in place,
+// and is kept when its target is not known: it may be the only copy of the user's file
+static void recoverInterruptedUpload() {
+    if (!SDCard.exists(kUploadOldPath)) {
+        // Nothing parked, so the journal is left over from a replace that got through
+        if (SDCard.exists(kUploadJournalPath)) SDCard.remove(kUploadJournalPath);
+        return;
+    }
+    char dest[512] = {0};
+    File32 j;
+    if (j.open(kUploadJournalPath, O_RDONLY)) {
+        int n = j.read(dest, sizeof(dest) - 1);
+        dest[(n > 0) ? n : 0] = '\0';
+        j.close();
+    }
+    char canon[512];
+    if (!dest[0] || !canonicalizePath(dest, canon, sizeof(canon)) || strcmp(canon, "/") == 0) {
+        webLog("Upload recovery: %s kept, its target is not known", kUploadOldPath);
+        return;
+    }
+    FatFile destFile;
+    FatFile oldFile;
+    bool destExists = destFile.open(canon, O_RDONLY);
+    bool sameFile = oldFile.open(kUploadOldPath, O_RDONLY) && sameFatEntry(destFile, oldFile);
+    destFile.close();
+    oldFile.close();
+    if (destExists) {
+        if (sameFile) {
+            // Cut off inside the rename, so both names hold one file. Removing either would free it
+            webLog("Upload recovery: %s and %s are one file, kept", kUploadOldPath, canon);
+            return;
+        }
+        // The new file got in place, so the parked old one is not needed
+        if (!SDCard.remove(kUploadOldPath)) return;
+        webLog("Upload recovery: replaced %s", canon);
+    } else {
+        // Cut off before the new file got in place: put the old one back
+        if (!SDCard.rename(kUploadOldPath, canon)) {
+            webLog("Upload recovery: cannot put %s back", canon);
+            return;
+        }
+        webLog("Upload recovery: put %s back", canon);
+    }
+    SDCard.remove(kUploadJournalPath);
+}
+
 // Puts the complete staging file in place of dest. An old dest is parked under
 // kUploadOldPath until the new file is in place, and put back if that fails
 static bool finishUpload(const char* stage, const char* dest, bool overwrite, char* err, size_t errSize) {
@@ -1646,18 +1706,35 @@ static bool finishUpload(const char* stage, const char* dest, bool overwrite, ch
     if (!checkUploadTarget(dest, overwrite, err, errSize)) return false;
     bool replacing = SDCard.exists(dest);
     if (replacing) {
-        if (SDCard.exists(kUploadOldPath)) SDCard.remove(kUploadOldPath);
+        if (SDCard.exists(kUploadOldPath)) {
+            // Left by a replace that was cut off. It may be the only copy of a file, so
+            // never just remove it
+            recoverInterruptedUpload();
+            if (SDCard.exists(kUploadOldPath)) {
+                snprintf(err, errSize, "Cannot replace file (%s in the way)", kUploadOldPath + 1);
+                return false;
+            }
+        }
+        if (!writeUploadJournal(dest)) {
+            snprintf(err, errSize, "Cannot replace file");
+            return false;
+        }
         if (!SDCard.rename(dest, kUploadOldPath)) {
+            SDCard.remove(kUploadJournalPath);
             snprintf(err, errSize, "Cannot replace file");
             return false;
         }
     }
     if (!SDCard.rename(stage, dest)) {
-        if (replacing) SDCard.rename(kUploadOldPath, dest);
+        // If the old file cannot go back now, the journal puts it back at the next start
+        if (replacing && SDCard.rename(kUploadOldPath, dest)) SDCard.remove(kUploadJournalPath);
         snprintf(err, errSize, "Failed to finalize file");
         return false;
     }
-    if (replacing) SDCard.remove(kUploadOldPath);
+    if (replacing) {
+        // Old file first: a journal with no parked file is harmless, the other way round is not
+        if (SDCard.remove(kUploadOldPath)) SDCard.remove(kUploadJournalPath);
+    }
     return true;
 }
 
@@ -1789,6 +1866,11 @@ static void executeJobInSdTask(WebJob* job) {
             }
             if (isWifiFile(canonPath) || isUploadWorkFile(canonPath)) {
                 snprintf(job->err, sizeof(job->err), "Not a disk image");
+                break;
+            }
+            if (isBeingDownloaded(canonPath)) {
+                // The host could write to it while the download reads it
+                snprintf(job->err, sizeof(job->err), "File is being downloaded");
                 break;
             }
             OpenResult res = openImage(canonPath, &disk[job->drive], diskMetadataPointers[job->drive]);
@@ -2432,6 +2514,8 @@ static void sdCardCheck() {
     if (sdCardRemount()) {
         s_sdLost = false;
         webLog("SD card found and remounted");
+        // The card may have been pulled while an upload replaced a file
+        recoverInterruptedUpload();
     }
 }
 #endif
@@ -2538,6 +2622,11 @@ void webServerPoll(bool drivesIdle) {
             }
         }
     }
+}
+
+// Runs on the SD task at start, before the web server and the drives use the card
+void webServerRecoverUpload() {
+    recoverInterruptedUpload();
 }
 
 void webServerCloseUpload() {

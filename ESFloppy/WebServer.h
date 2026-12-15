@@ -10,6 +10,7 @@
 void webServerStart(SdTaskParams* params);
 void webServerPoll(bool drivesIdle);
 void webServerCloseUpload();
+void webServerRecoverUpload();
 bool webServerIsStaConnected();
 bool webServerWifiConfigured();
 bool webServerStaHasIp(char* ipOut, size_t ipOutSize);
