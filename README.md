@@ -19,13 +19,13 @@ This is a fork of ESFloppy by Alex Anderson-McLeod ([alexthecat123](https://gith
 - The SD card can be pulled and put back while the board runs. All drives are ejected, and the card comes back without a reboot once every drive is closed. A card formatted with no partition table also works.
 - An upload over an existing file is written to a hidden staging file first, and replaces the old file only when it is complete, so a failed or cut off upload leaves the old file as it was. If the power or the card goes while the new file takes the old one's place, the board finishes the replace at the next start, or when the card is put back. File names must be plain ASCII. A mounted image cannot be replaced, renamed or deleted, also under another name for the same file (such as its 8.3 short name).
 - In Sony mode the file manager grays out 720K and 1.44MB images, because MFM disks are not currently supported by Alex's upstream code.
-- A wiring diagram and pinout for the board in `db19_wiring.html`. Open it in a browser.
+- A wiring diagram and pinout for the board in `db19_wiring.html`. [Open the wiring diagram](https://fletto2.github.io/ESFloppy_S3CAM/db19_wiring.html).
 
 <img src="images/s3cam_webui_files.png" width="800" />
 
 ## Hardware
 
-Solder the S3 CAM board to a DB-19 cable taken from an Apple drive, or to a 20-pin IDC ribbon that plugs into Alex's DB-19 Adapter. `db19_wiring.html` has both harnesses drawn from the bottom (solder side) of the board, with a checkoff sheet.
+Solder the S3 CAM board to a DB-19 cable taken from an Apple drive, or to a 20-pin IDC ribbon that plugs into Alex's DB-19 Adapter. The [wiring diagram](https://fletto2.github.io/ESFloppy_S3CAM/db19_wiring.html) has both harnesses drawn from the bottom (solder side) of the board, with a checkoff sheet.
 
 Unplug the camera ribbon from the board before you wire it, and leave it out. Every GPIO the drive signals use (4 to 14, 17, 18) is also a camera bus pin, so a fitted camera drives the same lines as the host and the board.
 
