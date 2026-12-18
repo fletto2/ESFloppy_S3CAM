@@ -381,6 +381,9 @@ static const char kFwTempPath[] = "/esf_fw.tmp";
 // Says which staged file goes where while it is put in place, so the step can be finished at the
 // next start if the power or the card goes in the middle of it
 static const char kUploadJournalPath[] = "/esf_up.jnl";
+// Firmware for the Apple II menu board writes a new folder here first. Kept, so that a card can
+// move between the boards
+static const char kDirTempPath[] = "/esf_dir.tmp";
 
 // True when two canonical paths name the same entry, by name or on the card
 static bool isSameEntry(const char* canonA, const char* canonB) {
@@ -401,7 +404,8 @@ static bool isWifiFile(const char* canon) {
 // from 2.0.11 and 2.0.12. A card may still hold them, and the .old one may be the only copy
 static bool isUploadWorkFile(const char* canon) {
     return isSameEntry(canon, kUploadTempPath) || isSameEntry(canon, kFwTempPath) ||
-           isSameEntry(canon, kUploadJournalPath) || isSameEntry(canon, "/.esfloppy_upload.tmp") ||
+           isSameEntry(canon, kUploadJournalPath) || isSameEntry(canon, kDirTempPath) ||
+           isSameEntry(canon, "/.esfloppy_upload.tmp") ||
            isSameEntry(canon, "/.esfloppy_upload.old") || isSameEntry(canon, "/.esfloppy_upload.dst");
 }
 
@@ -642,8 +646,9 @@ static void appendWifiLogOnSd(const char* ssid, const char* reason) {
         }
         check.close();
     }
+    if (trunc && !webServerRemoveFile("/esfloppy_wifi_log.txt")) return;
     File32 f;
-    oflag_t flags = O_WRONLY | O_CREAT | (trunc ? O_TRUNC : O_APPEND);
+    oflag_t flags = O_WRONLY | O_CREAT | O_APPEND;
     if (!f.open("/esfloppy_wifi_log.txt", flags)) {
         return;
     }
@@ -658,7 +663,9 @@ static void appendWifiLogOnSd(const char* ssid, const char* reason) {
 
 static esp_err_t handleRoot(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, WEB_UI_HTML, HTTPD_RESP_USE_STRLEN);
+    // Stored gzipped (webui/build_webui.py). Every browser in use accepts gzip.
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, (const char*)WEB_UI_HTML_GZ, sizeof(WEB_UI_HTML_GZ));
 }
 
 static esp_err_t handleCat(httpd_req_t* req) {
@@ -1597,7 +1604,8 @@ static bool isHiddenEntry(FatFile& entry, const char* name, bool inRoot) {
     if (!name || name[0] == '\0' || name[0] == '.') return true;
     if (inRoot && strcasecmp(name, kWifiFilePath + 1) == 0) return true;
     if (inRoot && (strcasecmp(name, kUploadTempPath + 1) == 0 || strcasecmp(name, kFwTempPath + 1) == 0 ||
-                   strcasecmp(name, kUploadJournalPath + 1) == 0)) {
+                   strcasecmp(name, kUploadJournalPath + 1) == 0 ||
+                   strcasecmp(name, kDirTempPath + 1) == 0)) {
         return true;
     }
     if (entry.isHidden() || entry.isSystem()) return true;
@@ -1710,12 +1718,34 @@ static bool openParent(const char* canon, FatFile* dir) {
     return dir->open(parent, O_RDONLY) && dir->isDir();
 }
 
-static EntryData readEntryData(const char* canon) {
+// True when a read error, and not a missing folder, can be why the folder of canon did not open
+static bool folderReadFailed(const char* canon) {
+    FatFile level[2];
+    int now = 0;
+    if (!level[0].open("/", O_RDONLY)) return true;
+    const char* name = canon + 1;
+    while (const char* slash = strchr(name, '/')) {
+        char part[256];
+        size_t len = (size_t)(slash - name);
+        if (len >= sizeof(part)) return false;
+        memcpy(part, name, len);
+        part[len] = '\0';
+        FatFile& next = level[1 - now];
+        next.close();
+        if (!next.open(&level[now], part, O_RDONLY)) return level[now].getError() != 0;
+        if (!next.isDir()) return false;
+        now = 1 - now;
+        name = slash + 1;
+    }
+    return true; // Every folder is there now, so the first try met a read error
+}
+
+static EntryData lookUpEntry(const char* canon) {
     EntryData d = {};
     FatFile dir;
     FatFile f;
     if (!openParent(canon, &dir)) {
-        d.readError = (strrchr(canon, '/') == canon); // The root folder is always there
+        d.readError = folderReadFailed(canon);
     } else if (!f.open(&dir, strrchr(canon, '/') + 1, O_RDONLY)) {
         d.readError = dir.getError() != 0;
     } else {
@@ -1727,6 +1757,13 @@ static EntryData readEntryData(const char* canon) {
     }
     dir.close();
     return d;
+}
+
+// A read error while SdFat compares a long name looks like a missing file, with no error flag. So
+// only a second look that finds nothing either counts
+static EntryData readEntryData(const char* canon) {
+    EntryData d = lookUpEntry(canon);
+    return (d.exists || d.readError) ? d : lookUpEntry(canon);
 }
 
 static bool sameData(const EntryData& d, uint32_t sector, uint32_t size) {
@@ -1768,28 +1805,138 @@ static uint32_t findEntrySector(const char* canon, uint32_t dirIndex) {
            (sectorInDir & (SDCard.sectorsPerCluster() - 1));
 }
 
-// Points an existing file at other data, in one sector write, so a power loss leaves either the
-// old or the new state. SdFat has no call for this. The file must not be open. Nothing is written
-// unless the sector read back holds the very entry that SdFat sees
-static bool setEntryData(const char* canon, uint32_t firstSector, uint32_t size) {
-    static uint8_t buf[512] __attribute__((aligned(4)));
+// Reads the card sector that holds the directory entry of canon into buf. Returns the entry in
+// buf, or nullptr unless the sector holds the very entry that SdFat sees. SdFat's sector cache is
+// written back and dropped, so SdFat reads the sector from the card again after it was changed
+static DirFat_t* loadEntrySector(const char* canon, uint8_t* buf, uint32_t* sector) {
     FatFile f;
-    if (!f.open(canon, O_RDONLY)) return false;
+    if (!f.open(canon, O_RDONLY)) return nullptr;
     DirFat_t current;
-    bool ok = f.isFile() && f.dirEntry(&current);
+    bool ok = f.dirEntry(&current);
     uint32_t dirIndex = f.dirIndex();
     f.close();
-    if (!ok) return false;
-    uint32_t sector = findEntrySector(canon, dirIndex);
-    // Write back and drop SdFat's sector cache, so it reads the changed entry from the card
-    if (sector == 0 || !SDCard.cacheClear() || !card->readSector(sector, buf)) return false;
+    if (!ok) return nullptr;
+    *sector = findEntrySector(canon, dirIndex);
+    if (*sector == 0 || !SDCard.cacheClear() || !card->readSector(*sector, buf)) return nullptr;
     DirFat_t* entry = (DirFat_t*)buf + dirIndex % (512 / sizeof(DirFat_t));
-    if (memcmp(entry, &current, sizeof(current)) != 0) return false;
-    uint32_t cluster = sectorToCluster(firstSector);
+    return (memcmp(entry, &current, sizeof(current)) == 0) ? entry : nullptr;
+}
+
+static uint8_t s_entryBuf[512] __attribute__((aligned(4))); // Only used on the SD task
+
+// Writes the FAT entry of a cluster, in both copies. SdFat has no public call for it
+static bool putFatEntry(uint32_t cluster, uint32_t value) {
+    const bool fat32 = SDCard.fatType() == 32;
+    const uint32_t sector = SDCard.fatStartSector() + (fat32 ? cluster >> 7 : cluster >> 8);
+    if (!SDCard.cacheClear() || !card->readSector(sector, s_entryBuf)) return false;
+    if (fat32) {
+        uint8_t* entry = s_entryBuf + (cluster & 127) * 4;
+        setLe32(entry, (getLe32(entry) & 0xF0000000) | (value & 0x0FFFFFFF)); // The top 4 bits are reserved
+    } else {
+        setLe16(s_entryBuf + (cluster & 255) * 2, (uint16_t)value);
+    }
+    return card->writeSector(sector, s_entryBuf) && card->writeSector(sector + SDCard.sectorsPerFat(), s_entryBuf);
+}
+
+// Makes sure that the folder of canon has room for the entries of that name. SdFat links a new
+// cluster to a full folder before it clears the cluster, so a power loss between the two shows
+// old data as files, whose clusters belong to other files. Here the cluster is cleared
+// first. False after a card error. With no cluster left it says true: SdFat then cannot grow the
+// folder either, and may still find room for a short name
+static bool makeRoomForName(const char* canon) {
+    uint32_t tail = 0;
+    const size_t need = (strlen(strrchr(canon, '/') + 1) + 12) / 13 + 1;
+    size_t room = 0;
+    {
+        FatFile dir;
+        if (!openParent(canon, &dir)) return false;
+        if (dir.isRootFixed()) return true; // The FAT16 root folder cannot grow
+        tail = (strrchr(canon, '/') == canon) ? SDCard.rootDirStart() : sectorToCluster(dir.firstSector());
+        bool atEnd = false;
+        uint32_t index = 0;
+        for (; index < 65536; index++) {
+            DirFat_t entry;
+            int got = dir.read(&entry, sizeof(entry));
+            if (got < 0) return false;
+            if (got != (int)sizeof(entry)) break;
+            atEnd = atEnd || entry.name[0] == FAT_NAME_FREE;
+            room = (atEnd || entry.name[0] == FAT_NAME_DELETED) ? room + 1 : 0;
+            if (room >= need) return true;
+        }
+        if (index >= 65536) return true; // As big as a folder can be: SdFat refuses the name
+    }
+    while (true) {
+        uint32_t next = 0;
+        int8_t res = SDCard.dbgFat(tail, &next);
+        if (res < 0 || (res == 1 && next < 2)) return false;
+        if (res == 0) break;
+        tail = next;
+    }
+    const uint32_t last = SDCard.clusterCount() + 1;
+    const uint32_t perCluster = SDCard.sectorsPerCluster();
+    for (; room < need; room += perCluster * (512 / sizeof(DirFat_t))) {
+        uint32_t cluster = tail;
+        while (true) {
+            cluster = (cluster >= last) ? 2 : cluster + 1;
+            if (cluster == tail) return true; // Card full
+            uint32_t value = 0;
+            int8_t res = SDCard.dbgFat(cluster, &value);
+            if (res < 0) return false;
+            if (res == 1 && value == 0) break;
+        }
+        if (!SDCard.cacheClear()) return false;
+        memset(s_entryBuf, 0, sizeof(s_entryBuf));
+        const uint32_t sector = SDCard.dataStartSector() + ((cluster - 2) << SDCard.sectorsPerClusterShift());
+        for (uint32_t i = 0; i < perCluster; i++) {
+            if (!card->writeSector(sector + i, s_entryBuf)) return false;
+        }
+        // A power loss between these two costs one cluster of space, no more
+        if (!putFatEntry(cluster, 0x0FFFFFFF) || !putFatEntry(tail, cluster)) return false;
+        tail = cluster;
+    }
+    return true;
+}
+
+static void setEntryCluster(DirFat_t* entry, uint32_t cluster) {
     setLe16(entry->firstClusterLow, (uint16_t)(cluster & 0xFFFF));
     setLe16(entry->firstClusterHigh, (uint16_t)(cluster >> 16));
+}
+
+// Points an existing file at other data, in one sector write, so a power loss leaves either the
+// old or the new state. SdFat has no call for this. No handle that may write the entry back later
+// can be open on it
+static bool setEntryData(const char* canon, uint32_t firstSector, uint32_t size) {
+    uint32_t sector = 0;
+    DirFat_t* entry = loadEntrySector(canon, s_entryBuf, &sector);
+    if (!entry || (entry->attributes & FS_ATTRIB_DIRECTORY)) return false;
+    setEntryCluster(entry, sectorToCluster(firstSector));
     setLe32(entry->fileSize, size);
-    return card->writeSector(sector, buf);
+    return card->writeSector(sector, s_entryBuf);
+}
+
+// Makes the entry canon stand for what the entry "from" stands for: data, size, dates and
+// attributes, all but the name. One sector write, like setEntryData
+static bool copyEntryTo(const char* canon, const DirFat_t& from) {
+    uint32_t sector = 0;
+    DirFat_t* entry = loadEntrySector(canon, s_entryBuf, &sector);
+    if (!entry) return false;
+    entry->attributes = from.attributes;
+    // The rest, after the name and the byte that holds its upper and lower case
+    const size_t rest = offsetof(DirFat_t, createTimeMs);
+    memcpy((uint8_t*)entry + rest, (const uint8_t*)&from + rest, sizeof(DirFat_t) - rest);
+    return card->writeSector(sector, s_entryBuf);
+}
+
+// Turns a file or folder into an empty file, in one sector write. Its clusters stay allocated.
+// A folder entry must never be left without a cluster: that would stand for the root folder
+static bool blankEntry(const char* canon) {
+    uint32_t sector = 0;
+    DirFat_t* entry = loadEntrySector(canon, s_entryBuf, &sector);
+    if (!entry) return false;
+    entry->attributes = FS_ATTRIB_ARCHIVE;
+    setEntryCluster(entry, 0);
+    setLe32(entry->fileSize, 0);
+    return card->writeSector(sector, s_entryBuf);
 }
 
 // Removes an upload work file. If its clusters are free already, or belong to the file sharedWith
@@ -1803,8 +1950,11 @@ static bool dropWorkFile(const char* path, const char* sharedWith) {
         EntryData other = readEntryData(sharedWith);
         entryOnly = !other.exists || other.sector == d.sector;
     }
-    if (entryOnly && !setEntryData(path, 0, 0)) return false;
-    return SDCard.remove(path);
+    // The entry lets go of its clusters before they are freed, see deleteEntry
+    FatFile f;
+    if (!entryOnly && !f.open(path, O_RDWR)) return false;
+    if (!blankEntry(path)) return false;
+    return entryOnly ? SDCard.remove(path) : f.remove(); // f still knows the clusters
 }
 
 // The contents of kUploadJournalPath
@@ -1816,8 +1966,13 @@ struct UploadJournal {
     uint32_t oldSize;
     uint32_t isFw;      // The staging file is kFwTempPath, not kUploadTempPath
     char dest[512];
+    // A rename or a new folder: the entry that dest takes over from. Empty for an upload, whose
+    // journal ends before this field, as in firmware without it
+    char src[512];
 };
 static const char kJournalMagic[8] = "ESFUPJ1";
+static const char kMoveJournalMagic[8] = "ESFUPJ2";
+static const size_t kUploadJournalSize = offsetof(UploadJournal, src);
 static UploadJournal s_journal; // Only used on the SD task. Too big for its stack
 // The upload that left a journal was reported as failed. It must not be put in place later, over
 // what a drive wrote to the old file since
@@ -1830,10 +1985,11 @@ static bool isJournalGone() {
 }
 
 static bool writeUploadJournal(const UploadJournal& j) {
-    if (!dropWorkFile(kUploadJournalPath, nullptr)) return false;
+    if (!dropWorkFile(kUploadJournalPath, nullptr) || !makeRoomForName(kUploadJournalPath)) return false;
     File32 f;
     if (!f.open(kUploadJournalPath, O_WRONLY | O_CREAT | O_EXCL)) return false;
-    bool ok = (f.write(&j, sizeof(j)) == sizeof(j)) && f.sync();
+    const size_t size = j.src[0] ? sizeof(j) : kUploadJournalSize;
+    bool ok = (f.write(&j, size) == size) && f.sync();
     f.close();
     if (!ok) dropWorkFile(kUploadJournalPath, nullptr);
     return ok;
@@ -1846,29 +2002,90 @@ static JournalState readUploadJournal(UploadJournal* j) {
     if (d.readError) return JournalUnreadable;
     // The size goes in last, so an empty journal is one that was not finished
     if (!d.exists || d.size == 0) return JournalNone;
-    if (d.size != sizeof(*j)) return JournalBad;
+    const bool isMove = (d.size == sizeof(*j));
+    if (!isMove && d.size != kUploadJournalSize) return JournalBad;
+    memset(j, 0, sizeof(*j));
     File32 f;
-    bool ok = f.open(kUploadJournalPath, O_RDONLY) && f.read(j, sizeof(*j)) == (int)sizeof(*j);
+    bool ok = f.open(kUploadJournalPath, O_RDONLY) && f.read(j, d.size) == (int)d.size;
     f.close();
     if (!ok) return JournalUnreadable;
-    return (memcmp(j->magic, kJournalMagic, sizeof(kJournalMagic)) == 0 && j->dest[0] == '/' &&
-            memchr(j->dest, '\0', sizeof(j->dest)) != nullptr) ? JournalValid : JournalBad;
+    if (memcmp(j->magic, isMove ? kMoveJournalMagic : kJournalMagic, sizeof(j->magic)) != 0 ||
+        j->dest[0] != '/' || !memchr(j->dest, '\0', sizeof(j->dest))) {
+        return JournalBad;
+    }
+    if (isMove && (j->src[0] != '/' || !memchr(j->src, '\0', sizeof(j->src)))) return JournalBad;
+    return JournalValid;
+}
+
+// Deletes the long name entries in the folder of canon that belong to no file. A power loss or a
+// card error leaves them, and SdFat then cannot make a file of that name
+static void clearOrphanNames(const char* canon) {
+    struct NamePart {
+        uint16_t index;
+        uint8_t order;
+        uint8_t checksum;
+    };
+    static NamePart parts[40]; // Only used on the SD task. One name takes up to 20
+    size_t count = 0;
+    FatFile dir;
+    if (!openParent(canon, &dir)) return;
+    bool atEnd = false;
+    for (uint32_t index = 0; !atEnd && index < 65536; index++) {
+        DirFat_t entry;
+        int got = dir.read(&entry, sizeof(entry));
+        if (got < 0) return;
+        atEnd = got != (int)sizeof(entry) || entry.name[0] == FAT_NAME_FREE;
+        const bool deleted = !atEnd && entry.name[0] == FAT_NAME_DELETED;
+        if (!atEnd && !deleted && entry.attributes == FAT_ATTRIB_LONG_NAME) {
+            const DirLfn_t* part = (const DirLfn_t*)&entry;
+            if (count == sizeof(parts) / sizeof(parts[0])) {
+                memmove(&parts[0], &parts[1], sizeof(parts) - sizeof(parts[0]));
+                count--;
+            }
+            parts[count++] = {(uint16_t)index, part->order, part->checksum};
+            continue;
+        }
+        // The parts right before a file are its own: 1, 2, 3... back to the one marked as last
+        size_t own = 0;
+        if (!atEnd && !deleted) {
+            uint8_t sum = 0;
+            for (uint8_t c : entry.name) sum = (uint8_t)(((sum & 1) << 7) + (sum >> 1) + c);
+            for (size_t k = 1; k <= count && own == 0; k++) {
+                const NamePart& part = parts[count - k];
+                if (part.checksum != sum || (part.order & 0x1F) != k) break;
+                if (part.order & FAT_ORDER_LAST_LONG_ENTRY) own = k;
+            }
+        }
+        for (size_t i = 0; i + own < count; i++) {
+            uint32_t sector = findEntrySector(canon, parts[i].index);
+            if (sector == 0 || !SDCard.cacheClear() || !card->readSector(sector, s_entryBuf)) return;
+            DirLfn_t* part = (DirLfn_t*)s_entryBuf + parts[i].index % (512 / sizeof(DirLfn_t));
+            if (part->attributes != FAT_ATTRIB_LONG_NAME || part->order != parts[i].order ||
+                part->checksum != parts[i].checksum) {
+                return;
+            }
+            part->order = FAT_NAME_DELETED;
+            if (!card->writeSector(sector, s_entryBuf)) return;
+        }
+        count = 0;
+    }
 }
 
 // Makes the empty file that a new upload goes to
 static bool makeEmptyTarget(const char* dest) {
-    File32 f;
-    bool made = f.open(dest, O_WRONLY | O_CREAT | O_EXCL) && f.sync();
-    if (made && !readEntryData(dest).exists) {
-        // Long name entries left here by a power loss hide the next entry of the same name
-        // from SdFat. A second one is found, so make that and remove the hidden one
-        File32 second;
-        made = second.open(dest, O_WRONLY | O_CREAT | O_EXCL) && second.sync();
-        second.close();
-        f.remove();
+    // Orphan parts of the same name can hide the new entry now, or later, when another file takes
+    // the free entry between them. A card error while the file is made leaves some too
+    for (int tries = 0; tries < 2; tries++) {
+        clearOrphanNames(dest);
+        if (readEntryData(dest).exists) return tries > 0; // Made by the first try after all
+        if (!makeRoomForName(dest)) continue;
+        File32 f;
+        bool made = f.open(dest, O_WRONLY | O_CREAT | O_EXCL) && f.sync();
+        f.close();
+        if (made && readEntryData(dest).exists) return true;
     }
-    f.close();
-    return made;
+    clearOrphanNames(dest);
+    return false;
 }
 
 // Swaps the data of the staging file and the target. True once the target holds the new data.
@@ -1887,19 +2104,75 @@ static bool clearUpload(const UploadJournal& j) {
     return dropWorkFile(j.isFw ? kFwTempPath : kUploadTempPath, j.dest) && dropWorkFile(kUploadJournalPath, nullptr);
 }
 
+// The ".." entry of a folder names the folder above it. Corrects it after a move
+static bool fixDotDot(const char* canon) {
+    FatFile f;
+    if (!f.open(canon, O_RDONLY)) return false;
+    bool isDir = f.isSubDir();
+    uint32_t sector = f.firstSector();
+    f.close();
+    if (!isDir) return true;
+    uint32_t parent = 0; // The root folder counts as 0, on FAT32 too
+    if (strrchr(canon, '/') != canon) {
+        FatFile dir;
+        if (!openParent(canon, &dir)) return false;
+        parent = sectorToCluster(dir.firstSector());
+        dir.close();
+    }
+    if (sector == 0 || !SDCard.cacheClear() || !card->readSector(sector, s_entryBuf)) return false;
+    DirFat_t* dotDot = (DirFat_t*)s_entryBuf + 1;
+    if (memcmp(dotDot->name, "..         ", 11) != 0) return true; // None there to correct
+    uint32_t now = ((uint32_t)getLe16(dotDot->firstClusterHigh) << 16) | getLe16(dotDot->firstClusterLow);
+    if (now == parent) return true;
+    setEntryCluster(dotDot, parent);
+    return card->writeSector(sector, s_entryBuf);
+}
+
+// Brings a rename or a new folder to an end, from any point it got to: done when dest has taken
+// over, else undone. True when nothing is left to do, so the journal can go
+static bool settleMove(const UploadJournal& j) {
+    EntryData src = readEntryData(j.src);
+    EntryData dest = readEntryData(j.dest);
+    if (src.readError || dest.readError) return false;
+    auto holdsIt = [&j](const EntryData& d) {
+        return d.exists && d.sector == j.newSector && (d.sector != 0 || d.isFile);
+    };
+    auto isEmptyFile = [](const EntryData& d) {
+        return d.exists && d.isFile && d.sector == 0 && d.size == 0;
+    };
+    if (holdsIt(dest)) {
+        if (holdsIt(src)) {
+            // Both names stand for the same clusters. An open drive could write the old entry back
+            if (isPathOrDescendantMounted(j.src) || isPathOrDescendantMounted(j.dest)) return false;
+            if (!fixDotDot(j.dest) || !blankEntry(j.src)) return false;
+            src = readEntryData(j.src);
+            if (src.readError || (j.newSector != 0 && holdsIt(src))) return false;
+        }
+        return !isEmptyFile(src) || SDCard.remove(j.src);
+    }
+    // dest is the empty file that was made for this
+    if (holdsIt(src) && isEmptyFile(dest) && !SDCard.remove(j.dest)) return false;
+    return strcmp(j.src, kDirTempPath) != 0 || dropWorkFile(kDirTempPath, nullptr);
+}
+
 // Finishes putting an upload in place that a power loss or a pulled card stopped part way. The
 // journal is written only after all the data is on the card, so the upload itself is complete.
 // If the target changed since then (the card was in a computer, or a drive holds it), or
 // the web page was told that the upload failed, the target stays as it is. After a read
-// error everything stays, and the next start or upload tries again
+// error everything stays, and the next start or upload tries again.
+// Also finishes or undoes a rename or a new folder that was stopped part way
 static void recoverInterruptedUpload() {
-    const char* const stagePaths[] = {kUploadTempPath, kFwTempPath};
+    const char* const stagePaths[] = {kUploadTempPath, kFwTempPath, kDirTempPath};
     JournalState state = readUploadJournal(&s_journal);
     if (state == JournalUnreadable) {
         webLog("Upload recovery: cannot read %s", kUploadJournalPath);
         return;
     }
-    if (state == JournalValid) {
+    if (state == JournalValid && s_journal.src[0]) {
+        bool ok = settleMove(s_journal);
+        webLog("Rename recovery: %s %s", ok ? "settled" : "cannot settle", s_journal.dest);
+        if (!ok) return;
+    } else if (state == JournalValid) {
         const UploadJournal& j = s_journal;
         const char* stagePath = j.isFw ? kFwTempPath : kUploadTempPath;
         EntryData stage = readEntryData(stagePath);
@@ -1939,9 +2212,15 @@ static void recoverInterruptedUpload() {
 static bool finishUpload(const char* stage, const char* dest, bool overwrite, char* err, size_t errSize) {
     // A drive may have mounted the old file while the upload ran
     if (!checkUploadTarget(dest, overwrite, err, errSize)) return false;
+    // A rename that could not be finished while this upload ran still needs the journal
+    if (!isJournalGone()) {
+        snprintf(err, errSize, "Cannot finish the last change on the SD card");
+        return false;
+    }
     EntryData staged = readEntryData(stage);
-    bool isNewFile = !SDCard.exists(dest);
-    if (!staged.isFile || (isNewFile && !makeEmptyTarget(dest))) {
+    EntryData before = readEntryData(dest);
+    bool isNewFile = !before.exists;
+    if (!staged.isFile || before.readError || (isNewFile && !makeEmptyTarget(dest))) {
         snprintf(err, errSize, "Cannot create file");
         return false;
     }
@@ -1970,6 +2249,135 @@ static bool finishUpload(const char* stage, const char* dest, bool overwrite, ch
         if (isNewFile && sameData(readEntryData(dest), 0, 0)) SDCard.remove(dest);
     }
     return ok;
+}
+
+// Before a job changes names on the card: finishes what an earlier one left undone. Two names may
+// stand for the same clusters until then
+static bool settleLastChange(char* err, size_t errSize) {
+    if (isJournalGone()) return true;
+    if (!s_uploadOpen) recoverInterruptedUpload();
+    if (isJournalGone()) return true;
+    snprintf(err, errSize, "Cannot finish the last change on the SD card");
+    return false;
+}
+
+// True when dest can be made: a name SdFat can create, in a folder that exists, and not taken
+static bool checkNewName(const char* dest, char* err, size_t errSize) {
+    const char* name = strrchr(dest, '/') + 1;
+    bool nameOk = strlen(name) <= 255;
+    for (const char* c = name; nameOk && *c; c++) {
+        if ((unsigned char)*c >= 0x80 || strchr("\"*:<>?|", *c)) nameOk = false;
+    }
+    if (!nameOk) {
+        snprintf(err, errSize, "Name must be plain ASCII without \" * : < > ? |");
+        return false;
+    }
+    FatFile dir;
+    if (!openParent(dest, &dir)) {
+        snprintf(err, errSize, "Folder not found");
+        return false;
+    }
+    dir.close();
+    EntryData d = readEntryData(dest);
+    if (d.exists || d.readError) {
+        snprintf(err, errSize, d.exists ? "Already exists" : "SD read failed");
+        return false;
+    }
+    return true;
+}
+
+// Moves what src stands for to the new name dest. SdFat's rename makes an entry with clusters of
+// its own, then changes it in several writes, so a power loss can leave two names for the same
+// clusters or a folder whose clusters are free. Here one sector write makes dest take over, and
+// the journal says how to go on from there
+static bool moveEntry(const char* src, const char* dest, bool asFolder) {
+    FatFile f;
+    DirFat_t entry;
+    bool ok = f.open(src, O_RDONLY) && f.dirEntry(&entry);
+    UploadJournal& j = s_journal;
+    memset(&j, 0, sizeof(j));
+    memcpy(j.magic, kMoveJournalMagic, sizeof(j.magic));
+    j.newSector = f.firstSector();
+    j.newSize = f.isFile() ? f.fileSize() : 0;
+    f.close();
+    if (!ok) return false;
+    if (asFolder) {
+        entry.attributes = FS_ATTRIB_DIRECTORY;
+        setLe32(entry.fileSize, 0);
+    }
+    strlcpy(j.dest, dest, sizeof(j.dest));
+    strlcpy(j.src, src, sizeof(j.src));
+    if (!writeUploadJournal(j)) return false;
+    if (makeEmptyTarget(dest)) copyEntryTo(dest, entry);
+    // A second try gets past a single card error
+    bool settled = settleMove(j) || settleMove(j);
+    if (!settled || !dropWorkFile(kUploadJournalPath, nullptr)) {
+        webLog("Rename: cannot clean up after %s, retried later", dest);
+    }
+    EntryData from = readEntryData(src);
+    EntryData to = readEntryData(dest);
+    return to.exists && to.sector == j.newSector && !from.exists && !from.readError;
+}
+
+static bool renameEntry(const char* src, const char* dest, char* err, size_t errSize) {
+    if (!settleLastChange(err, errSize) || !checkNewName(dest, err, errSize)) return false;
+    EntryData from = readEntryData(src);
+    if (!from.exists) {
+        snprintf(err, errSize, from.readError ? "SD read failed" : "Not found");
+        return false;
+    }
+    if (moveEntry(src, dest, false)) return true;
+    snprintf(err, errSize, "Rename failed (SD card full or failing)");
+    return false;
+}
+
+// Deletes a file or an empty folder. SdFat frees the clusters first and the entry last, so a power
+// loss leaves a name for clusters that other files then take. Here the entry lets go of them
+// first: a power loss leaves the file as it was, or empty, with at worst some space lost
+static bool deleteEntry(const char* canon, char* err, size_t errSize) {
+    if (!settleLastChange(err, errSize)) return false;
+    EntryData d = readEntryData(canon);
+    if (!d.exists) {
+        snprintf(err, errSize, d.readError ? "SD read failed" : "Not found");
+        return false;
+    }
+    FatFile f;
+    bool ok = f.open(canon, d.isFile ? O_RDWR : O_RDONLY);
+    if (ok && !d.isFile) {
+        FatFile inside;
+        bool used = inside.openNext(&f, O_RDONLY);
+        inside.close();
+        if (used) {
+            snprintf(err, errSize, "Cannot delete folder (must be empty)");
+            return false;
+        }
+        ok = f.getError() == 0;
+    }
+    // Clusters that are free already, after a power loss in older firmware, may be another file's
+    const bool entryOnly = chainIsFreed(d.sector);
+    ok = ok && blankEntry(canon);
+    if (ok && entryOnly) {
+        f.close();
+        ok = SDCard.remove(canon);
+    } else if (ok) {
+        // f still knows the clusters
+        ok = d.isFile ? f.remove() : f.rmdir();
+    }
+    if (!ok) snprintf(err, errSize, "Delete failed");
+    return ok;
+}
+
+// For files that other code on the SD task removes or moves: the same order of writes as above, so
+// a power loss leaves no name for clusters that are free. Not while a rename or an upload
+// is unfinished: two names may stand for the same clusters then
+bool webServerRemoveFile(const char* path) {
+    return isJournalGone() && dropWorkFile(path, nullptr);
+}
+
+bool webServerMoveFile(const char* src, const char* dest) {
+    char err[64];
+    if (chainIsFreed(readEntryData(src).sector)) return false; // Nothing left worth keeping
+    return webServerRemoveFile(dest) && renameEntry(src, dest, err, sizeof(err));
 }
 
 static void executeJobInSdTask(WebJob* job) {
@@ -2327,20 +2735,7 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "File is being downloaded");
                 break;
             }
-            FatFile target;
-            if (!target.open(canon, O_RDONLY)) {
-                snprintf(job->err, sizeof(job->err), "Not found");
-                break;
-            }
-            bool isDir = target.isDir();
-            target.close();
-            if (isDir) {
-                job->ok = SDCard.rmdir(canon);
-                if (!job->ok) snprintf(job->err, sizeof(job->err), "Cannot delete folder (must be empty)");
-            } else {
-                job->ok = SDCard.remove(canon);
-                if (!job->ok) snprintf(job->err, sizeof(job->err), "Delete failed");
-            }
+            job->ok = deleteEntry(canon, job->err, sizeof(job->err));
             break;
         }
         case JOB_RENAME: {
@@ -2382,8 +2777,7 @@ static void executeJobInSdTask(WebJob* job) {
                 snprintf(job->err, sizeof(job->err), "Target path is mounted");
                 break;
             }
-            job->ok = SDCard.rename(canon1, canon2);
-            if (!job->ok) snprintf(job->err, sizeof(job->err), "Rename failed");
+            job->ok = renameEntry(canon1, canon2, job->err, sizeof(job->err));
             break;
         }
         case JOB_UPLOAD_BEGIN: {
@@ -2400,7 +2794,7 @@ static void executeJobInSdTask(WebJob* job) {
             if (!checkUploadTarget(canon, job->overwrite, job->err, sizeof(job->err))) {
                 break;
             }
-            if (!isJournalGone() || !dropWorkFile(job->path2, nullptr)) {
+            if (!isJournalGone() || !dropWorkFile(job->path2, nullptr) || !makeRoomForName(job->path2)) {
                 snprintf(job->err, sizeof(job->err), "Cannot clear the last upload from the SD card");
                 break;
             }
@@ -2550,7 +2944,8 @@ static void executeJobInSdTask(WebJob* job) {
                 break;
             }
             File32 f;
-            if (!f.open(kWifiFilePath, O_WRONLY | O_CREAT | O_TRUNC)) {
+            if (!webServerRemoveFile(kWifiFilePath) || !makeRoomForName(kWifiFilePath) ||
+                !f.open(kWifiFilePath, O_WRONLY | O_CREAT | O_TRUNC)) {
                 snprintf(job->err, sizeof(job->err), "Cannot write /esfloppy_wifi.txt");
                 break;
             }

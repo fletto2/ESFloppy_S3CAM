@@ -277,9 +277,17 @@ IRAM_ATTR void debugPrint(const char* inString, uint32_t length) {
 bool isNewerVersion(const char* newVersion, const char* currentVersion) {
     uint32_t currentDigits[3] = {0, 0, 0}; // Arrays to hold the three parts of the version string for both versions
     uint32_t newDigits[3] = {0, 0, 0};
-    // Split both version strings into their three parts using sscanf
-    sscanf(currentVersion, "%u.%u.%u", &currentDigits[0], &currentDigits[1], &currentDigits[2]);
-    sscanf(newVersion, "%u.%u.%u", &newDigits[0], &newDigits[1], &newDigits[2]);
+    // Split both version strings into their three parts. Not with sscanf, which takes 9 KB of flash
+    auto split = [](const char* text, uint32_t* digits) {
+        for (int i = 0; i < 3 && *text >= '0' && *text <= '9'; i++) {
+            char* end = nullptr;
+            digits[i] = strtoul(text, &end, 10);
+            if (*end != '.') return;
+            text = end + 1;
+        }
+    };
+    split(currentVersion, currentDigits);
+    split(newVersion, newDigits);
     // Now iterate through the three parts of the version strings and compare them, starting with the most significant part
     for (uint32_t i = 0; i < 3; i++) {
         if (newDigits[i] != currentDigits[i]) {
@@ -343,12 +351,28 @@ struct FwUpdateFileName {
     const char* badPath;
 };
 
+static bool removeCardFile(const char* path) {
+#if HAS_WIFI
+    return webServerRemoveFile(path); // Safe against a power loss
+#else
+    return SDCard.remove(path);
+#endif
+}
+
+static bool moveCardFile(const char* from, const char* to) {
+#if HAS_WIFI
+    return webServerMoveFile(from, to);
+#else
+    return SDCard.rename(from, to);
+#endif
+}
+
 static void quarantineBadFwFile(const FwUpdateFileName& name) {
     if (SDCard.exists(name.badPath)) {
-        SDCard.remove(name.badPath);
+        removeCardFile(name.badPath);
     }
-    if (!SDCard.rename(name.path, name.badPath)) {
-        SDCard.remove(name.path);
+    if (!moveCardFile(name.path, name.badPath)) {
+        removeCardFile(name.path);
     }
 }
 
@@ -645,7 +669,7 @@ static void attemptFirmwareUpdateFrom(const FwUpdateFileName& name, bool forceUp
     // Remove the update file before the switch. If it stayed, and the new image rolled back
     // (no WiFi IP in time), this image would flash it again at every boot
     updateFile.close();
-    if (!SDCard.remove(name.path)) {
+    if (!removeCardFile(name.path)) {
         // Not switched, so nothing changes. Rename the file if that works, so the
         // next boot does not read it and write the OTA slot all over again
         quarantineBadFwFile(name);

@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FIRMWARE_VERSION "2.0.14"
+#define FIRMWARE_VERSION "2.0.17"
 
 // Firmware Changelog:
 // 1.0 - Initial release
@@ -22,6 +22,9 @@
 // 2.0.12 - S3 CAM upload replace undone after a power loss or pulled card, no mount of an image being downloaded
 // 2.0.13 - S3 CAM upload replace in one step that a power loss cannot split, chunked uploads refused, WiFi save and reconnect fixes
 // 2.0.14 - S3 CAM upload recovery keeps everything after a read error, and never applies an upload reported as failed
+// 2.0.15 - S3 CAM web rename and delete are safe against power cuts and card errors
+// 2.0.16 - S3 CAM growing a full folder, WiFi save and update file removal are safe against power cuts
+// 2.0.17 - S3 CAM smaller firmware: web page stored compressed, track encoder built for size
 
 struct FirmwareUpdateHeader {
     char magicString[8]; // A magic string "ESFloppy" that identifies this as an ESFloppy firmware update file

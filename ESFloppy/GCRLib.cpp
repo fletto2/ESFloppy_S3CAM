@@ -578,7 +578,7 @@ __attribute__((optimize("Ofast"))) IRAM_ATTR InterleaveTable getSonyTwiggyInterl
 
 // Sets a bit in a GCR track buffer at the given bit offset to the given value (0 or 1)
 // This way I don't have to consider killing myself after doing this same stupid math a million times in a row in the following functions
-__attribute__((optimize("Ofast"))) IRAM_ATTR void setGCRBit(uint8_t* gcrTrackBuffer, uint32_t bitOffset, bool value) {
+__attribute__((optimize("O2"))) IRAM_ATTR void setGCRBit(uint8_t* gcrTrackBuffer, uint32_t bitOffset, bool value) {
     if (bitOffset >= DISK_II_MAX_TRACK_BITS) {
         return; // If we're out of bounds of the track buffer, just return
     }
@@ -596,7 +596,7 @@ __attribute__((optimize("Ofast"))) IRAM_ATTR void setGCRBit(uint8_t* gcrTrackBuf
 // Unlike Sony/Twiggy, it encodes into a big flat buffer instead of individual sector structs
 // Once again, this is because I'm trying a new strategy for Disk II and /// emulation that I think will be easier and better if I ever do flux images
 // This function auto-detects 6-and-2 versus 5-and-3 and encodes accordingly
-__attribute__((optimize("Ofast"))) IRAM_ATTR void encodeDiskIITrackToGCR(uint8_t track, uint8_t* decodedTrackBuffer, uint8_t* gcrTrackBuffer, DiskImageMetadata* metadata) {
+__attribute__((optimize("O2"))) IRAM_ATTR void encodeDiskIITrackToGCR(uint8_t track, uint8_t* decodedTrackBuffer, uint8_t* gcrTrackBuffer, DiskImageMetadata* metadata) {
     // Let's start by explaining the Disk II and /// 6-and-2 sector format
     // the 6-and-2 codeword table is identical to Sony/Twiggy, so no need to re-explain that
     // But the sector format is completely different; for one, there are 16 sectors per track instead of a variable number
@@ -913,7 +913,7 @@ __attribute__((optimize("Ofast"))) IRAM_ATTR void encodeDiskIITrackToGCR(uint8_t
 // If the offset is out of bounds, it returns 0x00, which is an invalid GCR byte
 // If the offset is large enough that it would read past the end of the buffer (like 49997), it reads the in-bounds bits and then wraps around to the buffer start
 // If we wrapped past firstSectorPointer, then wrapAround is set to true; it's sticky, so once it's set to true, it stays true until the caller resets it
-__attribute__((optimize("Ofast"))) IRAM_ATTR uint8_t getNextGCRByte(uint8_t* gcrTrackBuffer, uint32_t *bitOffset, uint32_t firstSectorPointer, bool *wrapAround) {
+__attribute__((optimize("O2"))) IRAM_ATTR uint8_t getNextGCRByte(uint8_t* gcrTrackBuffer, uint32_t *bitOffset, uint32_t firstSectorPointer, bool *wrapAround) {
     // If the offset is out of bounds, just return 0x00
     if (*bitOffset >= DISK_II_TRACK_CELLS) {
         return 0x00;
@@ -959,7 +959,7 @@ __attribute__((optimize("Ofast"))) IRAM_ATTR uint8_t getNextGCRByte(uint8_t* gcr
 // Compares then next byteCount valid GCR bytes starting at the given bit offset in the GCR track buffer to the given byte array
 // If they're equal, it returns true and updates the bit offset to the next bit after the last GCR byte
 // Otherwise it returns false and updates the bit offset to the next GCR byte after the one that we came in on
-__attribute__((optimize("Ofast"))) bool compareNextGCRBytes(uint8_t* gcrTrackBuffer, uint32_t *bitOffset, uint32_t firstSectorPointer, bool *wrapAround, const uint8_t* byteArray, uint32_t byteCount) {
+__attribute__((optimize("O2"))) bool compareNextGCRBytes(uint8_t* gcrTrackBuffer, uint32_t *bitOffset, uint32_t firstSectorPointer, bool *wrapAround, const uint8_t* byteArray, uint32_t byteCount) {
     // Iterate through the next byteCount GCR bytes
     uint32_t prevBitOffset = *bitOffset; // Store the previous bit offset so we can restore it if we don't find a match
     for (uint32_t i = 0; i < byteCount; i++) {
@@ -983,7 +983,7 @@ __attribute__((optimize("Ofast"))) bool compareNextGCRBytes(uint8_t* gcrTrackBuf
 // And this function does the opposite; it takes the flat Apple II or /// GCR buffer and decodes it into a flat decoded buffer
 // Once again, it works for both 6-and-2 and 5-and-3
 // It returns the number of sectors it successfully decoded
-__attribute__((optimize("Ofast"))) IRAM_ATTR uint32_t decodeDiskIITrackFromGCR(uint8_t track, uint8_t* gcrTrackBuffer, uint8_t* decodedTrackBuffer, DiskImageMetadata* metadata) {
+__attribute__((optimize("O2"))) IRAM_ATTR uint32_t decodeDiskIITrackFromGCR(uint8_t track, uint8_t* gcrTrackBuffer, uint8_t* decodedTrackBuffer, DiskImageMetadata* metadata) {
     bool is5and3 = metadata->imageType == RAW_5and3; // Whether or not this is a 5-and-3 disk (as opposed to 6-and-2)
     uint32_t cellPointer = 0; // The current bit position in the GCR buffer
     uint8_t currentGCRByte = 0; // The current GCR byte we're decoding; start it at the first byte of the track buffer
@@ -1309,7 +1309,7 @@ __attribute__((optimize("Ofast"))) IRAM_ATTR uint32_t decodeDiskIITrackFromGCR(u
 // This function takes a track from a NIB image and expands it into a full track buffer for that track
 // It returns the size (in bits) of the resulting track
 // The reason we need this is because a NIB image doesn't store sync bytes, so we have to reconstruct them before we actually use the track data
-__attribute__((optimize("Ofast"))) uint32_t expandNIBTrack(uint8_t* nibTrackBuffer, uint8_t* gcrTrackBuffer, DiskImageMetadata* metadata) {
+__attribute__((optimize("O2"))) uint32_t expandNIBTrack(uint8_t* nibTrackBuffer, uint8_t* gcrTrackBuffer, DiskImageMetadata* metadata) {
     // A NIB image stores track data as a series of byte-aligned GCR octets
     // It's literally just taking the data straight from the P6A state machine and writing it into a file
     // This works great for most GCR bytes since they're almost all 8 bits, but it doesn't work for the self-sync bytes
@@ -1477,7 +1477,7 @@ __attribute__((optimize("Ofast"))) uint32_t expandNIBTrack(uint8_t* nibTrackBuff
 
 // And this does the reverse; it takes a full track buffer and compresses it into a NIB track for storage in a NIB image
 // It returns the number of bytes written to the NIB track buffer
-__attribute__((optimize("Ofast"))) uint32_t compressNIBTrack(uint8_t* nibTrackBuffer, uint8_t* gcrTrackBuffer, uint32_t bitCount) {
+__attribute__((optimize("O2"))) uint32_t compressNIBTrack(uint8_t* nibTrackBuffer, uint8_t* gcrTrackBuffer, uint32_t bitCount) {
     // This process is simple in theory but a bit tougher in practice
     // All we really need to do here is emulate the P6A state machine and write the resulting GCR octets into the NIB track buffer
     // Emulating the P6A is really easy:
